@@ -19,9 +19,11 @@ needs no interpolation function for it and says, as before, that the
 varying is read at the pixel. The statement is part of the profile's
 fingerprint, so the keys of the devices that state it move and no other's
 do. The runtime states it by a driver-bug row,
-DriverBug::OffsetInterpolationCost, for Qualcomm's driver from
-0x80320040. It is the table's one row for a cost and not a fault. The
-place was not measured on another driver.
+DriverBug::OffsetInterpolationCost, for Qualcomm's driver 0x80320040. It
+is the table's one row for a cost and not a fault. The place was not
+measured on another version, so the row holds that one alone. A device
+test prints where any driver reads the varying as it is, which is what the
+range can grow by.
 
 In iDroid on that phone the pass in which Apple's Maps draws its map takes
 5.4 million GPU cycles where it took 14.
@@ -33,42 +35,43 @@ sources and validation's rule for the new member follow.
 Upstream-Status: Pending
 Signed-off-by: jackie099 <jackie099@me.com>
 ---
- crates/metal2vulkan-runtime/README.md         |   8 +
+ crates/metal2vulkan-runtime/README.md         |   9 +
  crates/metal2vulkan-runtime/src/device.rs     |   5 +-
- .../metal2vulkan-runtime/src/driver_bugs.rs   |  26 ++-
+ .../metal2vulkan-runtime/src/driver_bugs.rs   |  30 ++-
  crates/metal2vulkan-runtime/src/floor.rs      |   8 +
- .../src/tests/center_reads.rs                 | 187 ++++++++++++++++++
- .../src/tests/driver_bugs.rs                  |  21 +-
+ .../src/tests/center_reads.rs                 | 222 ++++++++++++++++++
+ .../src/tests/driver_bugs.rs                  |  24 +-
  crates/metal2vulkan-runtime/src/tests/mod.rs  |   1 +
  .../runtime-sources.sha256                    |   2 +-
  .../src/candidate/platform/profiles.rs        |   3 +
  .../src/candidate/platform/profiles/tests.rs  |   2 +
  crates/metal2vulkan/src/cache/mod.rs          |   2 +-
  crates/metal2vulkan/src/device/derive.rs      |  11 +-
- crates/metal2vulkan/src/device/description.rs |  12 ++
- crates/metal2vulkan/src/device/profile.rs     |  49 +++--
- .../metal2vulkan/src/lower/stage_io/plan.rs   |  25 ++-
- .../src/tests/engine_multisample.rs           |  77 ++++++++
+ crates/metal2vulkan/src/device/description.rs |  12 +
+ crates/metal2vulkan/src/device/profile.rs     |  49 ++--
+ .../metal2vulkan/src/lower/stage_io/plan.rs   |  25 +-
+ .../src/tests/engine_multisample.rs           |  77 ++++++
  crates/metal2vulkan/tests/api_signatures.tsv  |   2 +
  docs/API.md                                   |  10 +-
- 18 files changed, 419 insertions(+), 32 deletions(-)
+ 18 files changed, 462 insertions(+), 32 deletions(-)
  create mode 100644 crates/metal2vulkan-runtime/src/tests/center_reads.rs
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
-index e3e0cfd0cb63f4111960b389cf832416780eb310..8e02f1d43b094d8480ff592a624b5aa6624459c4 100644
+index e3e0cfd0cb63f4111960b389cf832416780eb310..86ad0410cabf514110d724fc14a1e5871e478ffa 100644
 --- a/crates/metal2vulkan-runtime/README.md
 +++ b/crates/metal2vulkan-runtime/README.md
-@@ -12390,6 +12390,14 @@ Max-Q at 581.29 made a guest desktop's pipelines with it. No version between was
+@@ -12390,6 +12390,15 @@ Max-Q at 581.29 made a guest desktop's pipelines with it. No version between was
  528.24, and the row holds them all. Its cards with `shaderFloat16` hold the instruction in no
  module.
  
 +A fragment function of a pipeline of more than one sample reads its centre varyings through
 +`InterpolateAtOffset` at offset 0, as Vulkan lets a device read an undecorated input anywhere in
-+the pixel. Qualcomm's driver from 0x80320040 is the driver-bug row
++the pixel. Qualcomm's driver 0x80320040 is the driver-bug row
 +`floor::DriverBug::OffsetInterpolationCost`: there they are read as they are. On an Adreno 830 a
 +draw over a whole target of 4 samples took 3.6 million GPU cycles through the instruction and 0.1
 +million without, and both read the pixel's centre, in 7.7 million fragments of small triangles and
-+in 15.4 million that ran once a sample.
++in 15.4 million that ran once a sample. No other version is measured, and the row holds none: the
++device tests of `src/tests/center_reads.rs` print where a driver reads the varying as it is.
 +
  `sparseBinding` (`VkPhysicalDeviceFeatures`) chooses no form: device creation enables it only
  where the device offers imports over several dma-bufs (`Device::import_dma_bufs`, Imported
@@ -97,7 +100,7 @@ index b14acdbf225315b31dc0291f999a2784af7a5698..6000848cc58c586204ac99be9b8787af
                  .driver_bugs
                  .contains(&DriverBug::MultiTargetDualSrc)
 diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
-index 7adcd9185c6836d9d30a22e4e60e45d25ffe70e2..c5cb8078b81d72ac7f442d168dd60343f24340aa 100644
+index 7adcd9185c6836d9d30a22e4e60e45d25ffe70e2..0857cb51fb6fd417c8b7607d8a1291890de4e05d 100644
 --- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
 +++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
 @@ -1,7 +1,8 @@
@@ -111,7 +114,7 @@ index 7adcd9185c6836d9d30a22e4e60e45d25ffe70e2..c5cb8078b81d72ac7f442d168dd60343
  //! minimal repro, and where the repro was filed upstream, its report. `tests::one_path` holds each
  //! row's form and allows the identity nowhere else; a row whose range is closed names the test
  //! that holds it dies at the fixed version.
-@@ -598,6 +599,27 @@ const ROWS: &[Row] = rows! {
+@@ -598,6 +599,31 @@ const ROWS: &[Row] = rows! {
          versions: 0..,
          repro: "crates/metal2vulkan-runtime/src/driver_bugs.rs",
      },
@@ -128,30 +131,34 @@ index 7adcd9185c6836d9d30a22e4e60e45d25ffe70e2..c5cb8078b81d72ac7f442d168dd60343
 +    // perspective 0.3 % of them differed, by at most two units in the last place.
 +    // In the app Maps draws at 4 samples, and its background grid alone took 3.8 of the 13.3
 +    // million cycles of a picture. An Adreno 840 was reported slow with the instruction too
-+    // (https://github.com/tiann/iDroid/pull/1465); the place was not measured there. Versions
-+    // below are not measured, and no driver without the cost is known, so the range stays open.
++    // (https://github.com/tiann/iDroid/pull/1465); the place was not measured there.
++    // The range holds the measured version alone. It ends there not because the next one is fixed,
++    // but because Vulkan lets it read the input elsewhere in the pixel. It grows as a version's
++    // reads are measured: the device tests `tests::center_reads` print, for a driver without the
++    // row, whether the input read as it is is the centre's.
 +    DriverBug {
 +        bug: DriverBug::OffsetInterpolationCost,
 +        driver: vk::DriverId::QUALCOMM_PROPRIETARY,
-+        versions: 0x8032_0040..,
++        versions: 0x8032_0040..0x8032_0041,
 +        repro: "crates/metal2vulkan-runtime/src/driver_bugs.rs",
++        dies: "each_row_applies_to_its_own_driver_alone",
 +    },
      // A minute scrolling Settings on a Pixel 8 (r54p3) grew the mapping count
      // from 6,600 to 60,800, approaching the process limit.
      DriverBug {
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index 90dbcf1910ef116501dcdcbd5aef8e3a906e2473..0cf45e0e15d6d0a89f5544800854b43dd7d62625 100644
+index 90dbcf1910ef116501dcdcbd5aef8e3a906e2473..8cadd1e3e64c40d3060417aabadae6e398d7c3ab 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
 @@ -1762,6 +1762,14 @@ pub enum DriverBug {
      /// ([`RenderPassDescriptor::prefer_own_inputs`](crate::RenderPassDescriptor::prefer_own_inputs))
      /// renders the pooled fallback of its transient colours there from its start.
      TransientInputMemory,
-+    /// Qualcomm's driver (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`), from 0x80320040: a draw whose
++    /// Qualcomm's driver (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`) at 0x80320040: a draw whose
 +    /// fragments read an input through `InterpolateAtOffset`, at offset 0 as at any other, costs
 +    /// up to thirty times one that reads it as it is, which there is the same value: the driver
 +    /// reads an undecorated input at the pixel's centre in every invocation. Measured on an Adreno
-+    /// 830 at 0x80320040. A fragment function of a pipeline of more than one sample reads its
++    /// 830; no other version is, and the row holds none. A fragment function of a pipeline of more than one sample reads its
 +    /// centre varyings as they are there
 +    /// (`metal2vulkan::device::DeviceDescription::inputs_read_at_center`).
 +    OffsetInterpolationCost,
@@ -160,10 +167,10 @@ index 90dbcf1910ef116501dcdcbd5aef8e3a906e2473..0cf45e0e15d6d0a89f5544800854b43d
      RenderingPoolGrowth,
 diff --git a/crates/metal2vulkan-runtime/src/tests/center_reads.rs b/crates/metal2vulkan-runtime/src/tests/center_reads.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..cd06670562967f07cf28afb9a2b5d654e5061882
+index 0000000000000000000000000000000000000000..39692960c47887b182ee4d01192b7880cc09d617
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/tests/center_reads.rs
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,222 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 +//! Where a fragment function of a pipeline of four samples reads a centre varying: at the pixel's
 +//! centre in every invocation, as Metal does, whatever of the pixel the primitive covers and
@@ -175,17 +182,21 @@ index 0000000000000000000000000000000000000000..cd06670562967f07cf28afb9a2b5d654
 +//! it the covered samples' mean, which is the colour at the centre where each read it there.
 +//!
 +//! A device of the driver-bug row `DriverBug::OffsetInterpolationCost` reads the varying as it is,
-+//! and any other through `InterpolateAtOffset` at offset 0. The test holds what the row states.
++//! and any other through `InterpolateAtOffset` at offset 0. The first test holds what the row
++//! states. The second opens each device with the row stated, so any driver reads the varying as it
++//! is, and prints whether that is the centre's colour: a driver version the row does not hold may
++//! join it where it is, and Vulkan does not ask it of one.
 +
 +#[cfg(any(m2v_gpu, m2v_cpu_icd))]
 +mod on_device {
 +    use crate::floor::DriverBug;
-+    use crate::tests::command::on_device::{each_device, ran};
++    use crate::tests::command::on_device::{each_device, each_device_with, ran};
 +    use crate::tests::draw::on_device::{descriptor, examples, floats, pass, texels_of, Buffers};
 +    use crate::tests::interpolation::on_device::made;
 +    use crate::{
-+        ClearColor, CullMode, Device, FunctionDescriptor, Library, PixelFormat, PrimitiveType,
-+        StageSource, StorageMode, StoreAction, TextureDescriptor, TextureType, TextureUsage,
++        ClearColor, CullMode, Device, DeviceOptions, FunctionDescriptor, Library, PixelFormat,
++        PrimitiveType, StageSource, StorageMode, StoreAction, TextureDescriptor, TextureType,
++        TextureUsage,
 +    };
 +    use metal2vulkan_devtools::llvm_assemble_text;
 +
@@ -310,57 +321,88 @@ index 0000000000000000000000000000000000000000..cd06670562967f07cf28afb9a2b5d654
 +            .collect()
 +    }
 +
++    /// The functions, run once a pixel and once a sample.
++    const FUNCTIONS: [&str; 2] = ["once_a_pixel", "once_a_sample"];
++
++    fn fragments() -> Library {
++        Library::from_air(&llvm_assemble_text(FRAGMENTS)).expect("the fragment library")
++    }
++
++    /// How far the farthest colour `function` drew is from its pixel centre's. Prints it.
++    fn farthest(name: &str, device: &Device, fragments: &Library, function: &str) -> f32 {
++        let as_it_is = (device.core()).has_bug(DriverBug::OffsetInterpolationCost);
++        let texels = drawn(name, device, fragments, function);
++        let (mut whole, mut part, mut worst) = (0, 0, 0f32);
++        for y in 0..SIDE {
++            for x in 0..SIDE {
++                let at = (y * SIDE + x) as usize * 4;
++                let [r, g, b, covered] = texels[at..at + 4] else {
++                    unreachable!()
++                };
++                if covered == 0.0 {
++                    continue;
++                }
++                whole += u32::from(covered == 1.0);
++                part += u32::from(covered < 1.0);
++                for (got, want) in [r, g, b].into_iter().zip(at_center(x, y)) {
++                    worst = worst.max((got / covered - want).abs());
++                }
++            }
++        }
++        assert!(
++            whole > 400 && part > 60,
++            "{name}: {whole} and {part} pixels"
++        );
++        println!(
++            "centre reads: {name}: {function}: {whole} whole and {part} part covered pixels, \
++             at most {worst} from the centre's colour, read as it is: {as_it_is}"
++        );
++        worst
++    }
++
 +    #[test]
 +    fn a_center_varying_is_the_pixel_centers_at_every_coverage_and_rate() {
-+        let fragments =
-+            Library::from_air(&llvm_assemble_text(FRAGMENTS)).expect("the fragment library");
++        let fragments = fragments();
 +        each_device(|name, _, device| {
-+            let as_it_is = (device.core()).has_bug(DriverBug::OffsetInterpolationCost);
-+            for function in ["once_a_pixel", "once_a_sample"] {
-+                let texels = drawn(name, &device, &fragments, function);
-+                let (mut whole, mut part, mut worst) = (0, 0, 0f32);
-+                for y in 0..SIDE {
-+                    for x in 0..SIDE {
-+                        let at = (y * SIDE + x) as usize * 4;
-+                        let [r, g, b, covered] = texels[at..at + 4] else {
-+                            unreachable!()
-+                        };
-+                        if covered == 0.0 {
-+                            continue;
-+                        }
-+                        whole += u32::from(covered == 1.0);
-+                        part += u32::from(covered < 1.0);
-+                        for (got, want) in [r, g, b].into_iter().zip(at_center(x, y)) {
-+                            worst = worst.max((got / covered - want).abs());
-+                        }
-+                    }
-+                }
-+                assert!(
-+                    whole > 400 && part > 60,
-+                    "{name}: {whole} and {part} pixels"
-+                );
++            for function in FUNCTIONS {
++                let worst = farthest(name, &device, &fragments, function);
 +                assert!(
 +                    worst < FAR,
-+                    "{name}: {function}: a colour {worst} from the centre's, read as it is: {as_it_is}"
-+                );
-+                println!(
-+                    "centre reads: {name}: {function}: {whole} whole and {part} part covered pixels, \
-+                     at most {worst} from the centre's colour, read as it is: {as_it_is}"
++                    "{name}: {function}: a colour {worst} from the centre's"
 +                );
 +            }
 +        });
 +    }
++
++    /// Holds nothing of where a driver reads the varying, which Vulkan leaves to it: what this
++    /// prints is what the row's range grows by.
++    #[test]
++    fn a_center_varying_read_as_it_is_prints_whether_it_is_the_pixel_centers() {
++        let fragments = fragments();
++        let stated = || DeviceOptions {
++            driver_bugs: &[DriverBug::OffsetInterpolationCost],
++            ..DeviceOptions::default()
++        };
++        each_device_with(stated, |name, _, device| {
++            assert!((device.core()).has_bug(DriverBug::OffsetInterpolationCost));
++            let there = FUNCTIONS
++                .map(|function| farthest(name, &device, &fragments, function))
++                .into_iter()
++                .all(|worst| worst < FAR);
++            println!("centre reads: {name}: the varying as it is, is the pixel centre's: {there}");
++        });
++    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
-index 93149297335ba2e2b7e2fc09bd8f8f42a89dd0d0..a1fcc8350b2bc74e11c21f75d22f93ae31b9e2c4 100644
+index 93149297335ba2e2b7e2fc09bd8f8f42a89dd0d0..61a50a73ac67a935e197d447c1836282eca41d13 100644
 --- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
 @@ -95,6 +95,10 @@ const INTEL_LEGACY: std::ops::Range<u32> = (101 << 14) | 2111..(101 << 14) | 300
  /// measured on, on an Adreno 750.
  const QUALCOMM_512_762_44: u32 = (512 << 22) | (762 << 12) | 44;
  
-+/// Qualcomm's driver 512.800.64, 0x80320040, where the offset interpolation row starts: the version
-+/// it was measured on, on an Adreno 830.
++/// Qualcomm's driver 512.800.64, 0x80320040, the one version the offset interpolation row holds and
++/// was measured on, on an Adreno 830.
 +const QUALCOMM_512_800_64: u32 = (512 << 22) | (800 << 12) | 64;
 +
  /// Qualcomm's driver 512.842.3, where the raster-order writes and drawless resolve rows
@@ -372,7 +414,7 @@ index 93149297335ba2e2b7e2fc09bd8f8f42a89dd0d0..a1fcc8350b2bc74e11c21f75d22f93ae
  /// version, and the input attachment reads and drawless resolve rows on Qualcomm's
 -/// at every version; the layered input reads row on lavapipe at
 -/// every version; and the shader tile-image colour read row on ARM's proprietary driver at every
-+/// at every version, and its offset interpolation row from [`QUALCOMM_512_800_64`] on; the layered
++/// at every version, and its offset interpolation row at [`QUALCOMM_512_800_64`] alone; the layered
 +/// input reads row on lavapipe at every version; and the shader tile-image colour read row on ARM's proprietary driver at every
  /// version.
  fn rows_of(driver: vk::DriverId, version: u32, info: &[u8]) -> &'static [DriverBug] {
@@ -381,7 +423,7 @@ index 93149297335ba2e2b7e2fc09bd8f8f42a89dd0d0..a1fcc8350b2bc74e11c21f75d22f93ae
          vk::DriverId::AMD_OPEN_SOURCE => &[DriverBug::PipelineLibraries],
          vk::DriverId::AMD_PROPRIETARY => &[DriverBug::PipelineLibraries, DriverBug::CaptureReplay],
          vk::DriverId::MESA_RADV => &[DriverBug::LinearPlanePitch],
-+        vk::DriverId::QUALCOMM_PROPRIETARY if version >= QUALCOMM_512_800_64 => &[
++        vk::DriverId::QUALCOMM_PROPRIETARY if version == QUALCOMM_512_800_64 => &[
 +            DriverBug::RasterOrderWrites,
 +            DriverBug::InputAttachmentReads,
 +            DriverBug::DrawlessResolve,
@@ -394,7 +436,17 @@ index 93149297335ba2e2b7e2fc09bd8f8f42a89dd0d0..a1fcc8350b2bc74e11c21f75d22f93ae
          vk::DriverId::QUALCOMM_PROPRIETARY => &[
              DriverBug::RasterOrderWrites,
              DriverBug::InputAttachmentReads,
-@@ -307,6 +321,9 @@ fn each_row_applies_to_its_own_driver_alone() {
+@@ -259,6 +273,9 @@ fn rows_of(driver: vk::DriverId, version: u32, info: &[u8]) -> &'static [DriverB
+ /// The shader tile-image colour read row applies to ARM's proprietary driver at v1.r49p1
+ /// (`0x0c401000`), where cross-format tile reads corrupted output, and at every version below and
+ /// past it, and not to PanVK's ID, which drives the same GPUs.
++/// The offset interpolation row applies to Qualcomm's driver at 512.800.64, where the plain read was
++/// measured at the pixel's centre, and at no version below or past it, 512.842.3 among them, which
++/// are not measured, and not to Turnip's ID, which drives the same GPUs.
+ #[test]
+ fn each_row_applies_to_its_own_driver_alone() {
+     let versions = [
+@@ -307,6 +324,9 @@ fn each_row_applies_to_its_own_driver_alone() {
          QUALCOMM_512_762_44 - 1,
          QUALCOMM_512_762_44,
          QUALCOMM_512_762_44 + 1,

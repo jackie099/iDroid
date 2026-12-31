@@ -92,6 +92,9 @@ class SetupActivity : ScreenActivity() {
 
     /** A device chosen on the first page is being made the app's (Kernel.switchTo takes a moment). */
     private var switching by mutableStateOf<Device?>(null)
+
+    /** Start was tapped in that moment: the guide goes on once the switch is made. */
+    private var startNext = false
     private var allSystems by mutableStateOf(false)
 
     /** The user asked for the way with a computer. */
@@ -337,7 +340,7 @@ class SetupActivity : ScreenActivity() {
                 "${d.system} ${d.version}",
                 "${d.name} · " + if (d in s.installed) getString(R.string.welcome_installed)
                     else getString(R.string.welcome_download, Setup.bytes(d.downloadTotal())),
-                icon = tile(d), selected = d == chosen,
+                icon = d.tile(), selected = d == chosen,
             ) { if (d != chosen) choose(d) }
         }
         val more = RowItem(
@@ -354,19 +357,12 @@ class SetupActivity : ScreenActivity() {
                 ),
             ),
             // Until the switch is made the app is still the device before: Start waits for it,
-            // or the pages that follow would be that one's.
-            GuideAction(getString(R.string.welcome_start), switching == null) { go(Step.CHECK) },
+            // or the pages that follow would be that one's. It does not look disabled meanwhile:
+            // that is a few hundredths of a second, seen as a blink at every choice.
+            GuideAction(getString(R.string.welcome_start)) {
+                if (switching == null) go(Step.CHECK) else startNext = true
+            },
         ) { DevicePicture(chosen) }
-    }
-
-    private fun tile(d: Device) = when (d) {
-        Device.PHONE -> Tile(Signs.Phone, Hue.Blue)
-        Device.PAD -> Tile(Signs.Tablet, Hue.Indigo)
-        Device.MAC -> Tile(Signs.Laptop, Hue.Slate)
-        Device.WATCH -> Tile(Signs.Watch, Hue.Orange)
-        Device.TV -> Tile(Signs.Tv, Hue.Purple)
-        Device.HOMEVIEW -> Tile(Signs.Square, Hue.Teal)
-        Device.VISION -> Tile(Signs.Goggles, Hue.Green)
     }
 
     /**
@@ -396,6 +392,10 @@ class SetupActivity : ScreenActivity() {
             if (fresh != null) {
                 lastSeen = fresh
                 switching = null
+                if (startNext) {
+                    startNext = false
+                    go(Step.CHECK)
+                }
             } else {  // set up already: the app opens as it
                 startActivity(
                     Intent(app, MainActivity::class.java)
@@ -511,7 +511,7 @@ class SetupActivity : ScreenActivity() {
             finding.takeIf { hardware },
             sections,
             GuideAction(getString(R.string.device_supported_list)) {
-                UpdateCheck.open(this, SettingsActivity.SITE + "/devices/")
+                UpdateCheck.open(this, UpdateCheck.SITE + "/devices/")
             },
             byCpu,
         ) {

@@ -702,7 +702,7 @@ secondary command buffer that inherits a dynamic rendering ends in a crash insid
 a later `vkQueueSubmit` (#3347), so its dynamic renderings record on the primary
 with their original stores (`DriverBug::SecondaryInDynamicRendering`). The initial zero clear, subpass ordering
 and load-to-read dependency stay in place. Late colour, depth, or stencil store action changes, additional planes, source attachment stand-ins or YCbCr targets,
-`StoreAndMultisampleResolve` and layered rendering keep their stores (`MultisampleResolve` passes with stand-in or copy-out resolves still discard the multisample source while keeping the resolved image's store). The query of a visibility result begins and ends in the secondary with the draws it counts. Pass traces mark omitted stores as `~<colour_hex>` with an optional `:d` / `:s` / `:ds` suffix for discarded depth/stencil.
+`StoreAndMultisampleResolve` and layered rendering keep their stores (`MultisampleResolve` passes with stand-in or copy-out resolves still discard the multisample source while keeping the resolved image's store). So do samples resolved after the rendering, which reads them from memory: into a plane of a 3D texture by `vkCmdResolveImage`, or in `BGR10_XR_sRGB` and `BGRA10_XR_sRGB` by a draw. The query of a visibility result begins and ends in the secondary with the draws it counts. Pass traces mark omitted stores as `~<colour_hex>` with an optional `:d` / `:s` / `:ds` suffix for discarded depth/stencil.
 
 When the decoder can bound every draw by the union of its scissors, both
 dynamic rendering and render pass objects can clip a scratch colour clear to

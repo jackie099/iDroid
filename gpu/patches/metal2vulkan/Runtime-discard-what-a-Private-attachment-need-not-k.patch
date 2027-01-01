@@ -13,6 +13,11 @@ back to memory for nobody.
 Take such an attachment of any other storage mode too, loaded or not. A
 load of a Memoryless one keeps the full stores, as before.
 
+A resolve made behind the rendering reads its samples from memory: the
+resolve command into a plane of a 3D texture, and the draws that average
+sRGB codes. Store those samples in every storage mode. Cleared Memoryless
+ones were left out before this change too, which was wrong.
+
 A pass that names a visibility result buffer may discard as well. A
 mode's query begins in the secondary with the draws it counts, so it now
 ends there: with its mode at the pass's end, else split, as at any other
@@ -38,22 +43,22 @@ cycles of the GPU to between 3.4 and 4.1 M. Advance RUNTIME_VERSION to
 Upstream-Status: Pending
 Signed-off-by: jackie099 <jackie099@me.com>
 ---
- crates/metal2vulkan-runtime/README.md         |  36 ++-
- crates/metal2vulkan-runtime/src/pass.rs       |  50 ++--
+ crates/metal2vulkan-runtime/README.md         |  37 ++-
+ crates/metal2vulkan-runtime/src/pass.rs       |  56 ++--
  .../src/render_encoder.rs                     |  94 +++++--
  .../src/render_encoder/pass_cut.rs            |   3 +-
  .../metal2vulkan-runtime/src/render_pass.rs   |   7 +-
  .../metal2vulkan-runtime/src/tests/dynamic.rs |   8 +-
  .../src/tests/indirect.rs                     |   2 +-
  .../src/tests/memoryless.rs                   | 239 +++++++++++++++++-
- .../metal2vulkan-runtime/src/tests/resolve.rs |   4 +-
+ .../metal2vulkan-runtime/src/tests/resolve.rs | 176 ++++++++++++-
  .../src/tests/transient_resolve.rs            |   8 +-
- .../src/tests/visibility.rs                   |  72 +++++-
+ .../src/tests/visibility.rs                   |  80 +++++-
  crates/metal2vulkan/src/cache/mod.rs          |   2 +-
- 12 files changed, 435 insertions(+), 90 deletions(-)
+ 12 files changed, 621 insertions(+), 91 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
-index e3e0cfd0cb63f4111960b389cf832416780eb310..632dd6ff7733dd3786562bfbb3ea4a81664ea968 100644
+index e3e0cfd0cb63f4111960b389cf832416780eb310..e248dd8116b741e7352cb9d4b2a8b10b9bc261df 100644
 --- a/crates/metal2vulkan-runtime/README.md
 +++ b/crates/metal2vulkan-runtime/README.md
 @@ -4144,7 +4144,7 @@ same colour with the larger mantissas.
@@ -86,7 +91,7 @@ index e3e0cfd0cb63f4111960b389cf832416780eb310..632dd6ff7733dd3786562bfbb3ea4a81
    `Unknown` store action stores, and the encoder's `set_color_store_action`,
    `set_depth_store_action` and `set_stencil_store_action` keep the texels even for a late
    `DontCare`. On a tile-based device this stores a target Metal could discard. A clear color is a `float` in a
-@@ -9397,17 +9398,26 @@ cache is answered compile-required on both.
+@@ -9397,17 +9398,27 @@ cache is answered compile-required on both.
  - On a device without the attachment feedback loop, a pass can resolve into persistent textures
    and discard the samples (`VK_ATTACHMENT_STORE_OP_DONT_CARE`). The pass has one layer and
    transient `Memoryless` colours, each with a `Clear` or `DontCare` load of the whole level and
@@ -107,14 +112,15 @@ index e3e0cfd0cb63f4111960b389cf832416780eb310..632dd6ff7733dd3786562bfbb3ea4a81
 +  pass stores or resolves into (`pass::discardable`): Metal leaves a `DontCare` attachment and the
 +  samples `MultisampleResolve` resolved undefined in all of them. Such a pass leaves no rendering
 +  open for the next encoder (`crate::joined`), and one cut between two command buffers stores all
-+  in its first piece. Measured on an Adreno 830 (`0x80320040`), an iPhone Duo's Maps panned at
++  in its first piece. A resolve made behind the rendering, by the resolve command or by a draw, reads
++  its samples from memory, so the pass stores those, `Memoryless` ones too. Measured on an Adreno 830 (`0x80320040`), an iPhone Duo's Maps panned at
 +  2487 x 2241: its map pass loads a `Private` 4-sample colour and only resolves it, beside
 +  `Memoryless` depth and stencil, and names a visibility result buffer it never counts in. It took
 +  5.6 M cycles of the GPU with the samples stored and 3.4 to 4.1 M without.
  - A depth attachment is loaded, cleared and stored as a color attachment is, its clear depth a
    `float`: an optimal image in its real layout, of the Vulkan format the translator's format table
    chooses by the device's format query (`Depth32Float` is `D32_SFLOAT`, `Depth32Float_Stencil8`
-@@ -10836,20 +10846,22 @@ cache is answered compile-required on both.
+@@ -10836,20 +10847,22 @@ cache is answered compile-required on both.
    tile, and through its twelve-bit sRGB table (docs/API.md, section 9;
    `PrecisionNote::DeviceColorConversion`, which `RenderPassDescriptor::precision_notes` announces
    for such a pass, decided by its descriptor).
@@ -143,7 +149,7 @@ index e3e0cfd0cb63f4111960b389cf832416780eb310..632dd6ff7733dd3786562bfbb3ea4a81
    840; those figures are theirs, and we have not repeated them. A pass that resolves one
    `Memoryless` 4-sample `BGRA8Unorm_sRGB` colour of 1170 x 2532, with no depth or stencil,
    took 1.687 ms of GPU time against 2.986 ms with the samples stored for one draw, and 1.838
-@@ -10860,7 +10872,7 @@ cache is answered compile-required on both.
+@@ -10860,7 +10873,7 @@ cache is answered compile-required on both.
    within their runs' spread. With a `Memoryless` `Depth32Float` beside the colour, discarded too,
    the 1170 x 2532 pass took 2.454 ms against 5.035 ms for one draw and 2.250 ms against 4.821 ms
    for 100, and its encoding 161 us against 102 us and 450 us against 372 us. They measured no guest
@@ -153,7 +159,7 @@ index e3e0cfd0cb63f4111960b389cf832416780eb310..632dd6ff7733dd3786562bfbb3ea4a81
    test option, with other device memory in the transient memory's place. Through a resolve image it
    ran so on lavapipe, the RX 550, the RX 7900 XTX, the Iris Xe and the RTX 2080, and through a
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
-index c5d21da943ef459da24fc6d80004994adabb6b2e..aa1bc9e297ac19b7f91292d061487b2dfc505489 100644
+index c5d21da943ef459da24fc6d80004994adabb6b2e..64a1f7d14b8591f20468a9c115bb0ea03c753d11 100644
 --- a/crates/metal2vulkan-runtime/src/pass.rs
 +++ b/crates/metal2vulkan-runtime/src/pass.rs
 @@ -7,7 +7,7 @@
@@ -192,7 +198,7 @@ index c5d21da943ef459da24fc6d80004994adabb6b2e..aa1bc9e297ac19b7f91292d061487b2d
      MultisampleResolve,
      /// `MTLStoreActionStoreAndMultisampleResolve`: the pass keeps the texels and resolves them.
      StoreAndMultisampleResolve,
-@@ -1184,17 +1184,24 @@ impl DiscardMask {
+@@ -1184,17 +1184,27 @@ impl DiscardMask {
      }
  }
  
@@ -207,6 +213,9 @@ index c5d21da943ef459da24fc6d80004994adabb6b2e..aa1bc9e297ac19b7f91292d061487b2d
 +/// image at encoder end). Excludes late stores, source stand-ins/YCbCr, layered rendering, and
 +/// extra planes. An interrupted encoder must retain every attachment in memory until resumed
 +/// draws finish.
++///
++/// The samples of a resolve made behind the rendering ([`Resolve::behind`]) are stored in every
++/// storage mode: the command or the draw that makes it reads them from memory.
  pub(crate) fn discardable(pass: &Pass, desc: &RenderPassDescriptor) -> DiscardMask {
 -    if pass.layers != 1 || !pass.planes.is_empty() || desc.visibility_result_buffer.is_some() {
 +    if pass.layers != 1 || !pass.planes.is_empty() {
@@ -223,7 +232,7 @@ index c5d21da943ef459da24fc6d80004994adabb6b2e..aa1bc9e297ac19b7f91292d061487b2d
      let check_attachment = |t: &Target,
                              load_action: LoadAction,
                              store_action: StoreAction,
-@@ -1216,24 +1223,17 @@ pub(crate) fn discardable(pass: &Pass, desc: &RenderPassDescriptor) -> DiscardMa
+@@ -1216,24 +1226,18 @@ pub(crate) fn discardable(pass: &Pass, desc: &RenderPassDescriptor) -> DiscardMa
                  if t.resolve.is_some() || resolve_texture.is_some() {
                      return None;
                  }
@@ -238,8 +247,10 @@ index c5d21da943ef459da24fc6d80004994adabb6b2e..aa1bc9e297ac19b7f91292d061487b2d
                  // storeOp remains STORE) after the render pass ends and never read the multisample
 -                // source attachment, so an uninterrupted pass may still discard a Memoryless
 -                // multisample source attachment.
-+                // source attachment, so an uninterrupted pass may still discard it.
-                 let (Some(_resolve), Some(_)) = (t.resolve.as_deref(), resolve_texture) else {
+-                let (Some(_resolve), Some(_)) = (t.resolve.as_deref(), resolve_texture) else {
++                // source attachment, so an uninterrupted pass may still discard it. A resolve made
++                // behind the rendering reads the samples there, from memory.
++                let (Some(resolve), Some(_)) = (t.resolve.as_deref(), resolve_texture) else {
                      return None;
                  };
                  *stored = true;
@@ -247,11 +258,11 @@ index c5d21da943ef459da24fc6d80004994adabb6b2e..aa1bc9e297ac19b7f91292d061487b2d
 -                    matches!(load_action, LoadAction::Clear | LoadAction::DontCare)
 -                        && t.texture.descriptor().storage_mode == crate::StorageMode::Memoryless,
 -                )
-+                Some(unkept(t, load_action))
++                Some(resolve.behind.is_none() && unkept(t, load_action))
              }
              _ => None,
          }
-@@ -1425,7 +1425,8 @@ impl Pass {
+@@ -1425,7 +1429,8 @@ impl Pass {
      /// Whether a later render encoder may go on in a rendering of it (`crate::joined`): it has an
      /// attachment, and its rendering's end does no more than store each: it resolves nothing,
      /// renders each in its own image, none of it read-only, at the device's own sample positions.
@@ -261,7 +272,7 @@ index c5d21da943ef459da24fc6d80004994adabb6b2e..aa1bc9e297ac19b7f91292d061487b2d
      pub(crate) fn left_open(&self) -> bool {
          let mut each = (self.colors.iter().flatten())
              .chain(&self.depth)
-@@ -1435,6 +1436,7 @@ impl Pass {
+@@ -1435,6 +1440,7 @@ impl Pass {
          self.render_area.extent.width == self.reach[0]
              && self.render_area.extent.height == self.reach[1]
              && !self.resolving
@@ -269,7 +280,7 @@ index c5d21da943ef459da24fc6d80004994adabb6b2e..aa1bc9e297ac19b7f91292d061487b2d
              && !self.stands_in
              && self.planes.is_empty()
              && self.still == 0
-@@ -1781,7 +1783,7 @@ impl Pass {
+@@ -1781,7 +1787,7 @@ impl Pass {
      }
  
      /// Begin dynamic rendering. Only the final store of an uninterrupted pass
@@ -278,7 +289,7 @@ index c5d21da943ef459da24fc6d80004994adabb6b2e..aa1bc9e297ac19b7f91292d061487b2d
      ///
      /// # Safety
      ///
-@@ -2545,7 +2547,7 @@ impl Pass {
+@@ -2545,7 +2551,7 @@ impl Pass {
              let mut safe = !self.resolving;
              if safe {
                  // Both paths check the actual store mask at begin time. A nonempty
@@ -832,10 +843,21 @@ index e6e693e1f7eb616c8051c482c02a7c28d49bd944..b807a426eeaccac8499b331e48eb78d1
      fn every_device_fails_a_memoryless_texture_s_blits_refuses_its_views_and_runs_the_rest() {
          each_device(|name, _, device| {
 diff --git a/crates/metal2vulkan-runtime/src/tests/resolve.rs b/crates/metal2vulkan-runtime/src/tests/resolve.rs
-index 674b7e164690051164456aabae26945b3f8f74e6..40f3e353d3c77240e712bfeb4a9cba1c060e62b2 100644
+index 674b7e164690051164456aabae26945b3f8f74e6..297450304b75d8d702a4f1c679b119f4a4c31f95 100644
 --- a/crates/metal2vulkan-runtime/src/tests/resolve.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/resolve.rs
-@@ -2309,7 +2309,9 @@ pub(crate) mod on_device {
+@@ -72,6 +72,10 @@
+ //! - With transient memory available and the attachment feedback loop hidden, only an uninterrupted
+ //!   `MultisampleResolve` of a transient colour discards the source. Check both store operations
+ //!   and the resolved pixels, including after a late change of the store action.
++//! - A resolve made behind the rendering reads its samples from memory, so the pass stores them,
++//!   `Private` or `Memoryless`, and still discards a depth beside them: `BGR10_XR_sRGB` samples,
++//!   which a draw resolves, and samples the resolve command resolves into a plane of a 3D texture.
++//!   Where the rendering resolves into the plane, the pass discards the samples.
+ 
+ use crate::error::{Error, Refusal};
+ use crate::pass::resolving;
+@@ -2309,7 +2313,9 @@ pub(crate) mod on_device {
              let expected = texels(|_, y| if y < SIDE / 2 { GREEN } else { BLACK });
              let private = four(name, &device, format).unwrap();
              for (texture, action, late, wanted) in [
@@ -846,6 +868,181 @@ index 674b7e164690051164456aabae26945b3f8f74e6..40f3e353d3c77240e712bfeb4a9cba1c
                  (&source, both, false, inline),
                  (&source, StoreAction::Unknown, true, inline),
                  (&source, resolve, true, store),
+@@ -2344,6 +2350,174 @@ pub(crate) mod on_device {
+         });
+     }
+ 
++    /// Renders the top half of a 4-sample `format` source green over the clear and resolves it into
++    /// plane `plane` of `into`: `Private` samples over black and `Memoryless` ones over blue, with
++    /// no depth and beside one the pass does not keep. The pass discards the depth, and the samples
++    /// but where `behind`, asked of the source, says the resolve is made behind the rendering; the
++    /// begin of a render pass object says the same. `check` sees `into` after each pass, told the
++    /// clear.
++    fn stored_for_the_resolve(
++        name: &str,
++        device: &Device,
++        format: PixelFormat,
++        (into, plane): (&Texture, u32),
++        behind: impl Fn(&Texture) -> bool,
++        check: impl Fn(&str, [f32; 4]),
++    ) {
++        use crate::render_pass::log_begins;
++        use crate::tests::draw::on_device::{vertices, BLACK, BLUE};
++        let library = examples();
++        let mut buffers = Buffers::new(device);
++        let (positions, colors) = vertices(device, &mut buffers);
++        let queue = device.new_command_queue(4).expect("a queue");
++        let ok = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
++        for beside in [false, true] {
++            let mut d = descriptor(&library, "colored_fragment", format);
++            d.raster_sample_count = 4;
++            d.depth_format = beside.then_some(PixelFormat::Depth32Float);
++            let state = state(name, device, &d);
++            for (storage, below) in [
++                (StorageMode::Private, BLACK),
++                (StorageMode::Memoryless, BLUE),
++            ] {
++                let what = format!("{name}: {format:?}, {storage:?}, depth {beside}");
++                let made = |format| {
++                    let mut td =
++                        TextureDescriptor::new(TextureType::Type2DMultisample, format, SIDE, SIDE);
++                    td.sample_count = 4;
++                    td.usage = TextureUsage::RENDER_TARGET;
++                    td.storage_mode = storage;
++                    (device.new_texture_for_views(&td))
++                        .unwrap_or_else(|error| panic!("{what}: {error}"))
++                };
++                let samples = made(format);
++                let behind = behind(&samples);
++                let mut p = pass(&samples, None);
++                let c = &mut p.color_attachments[0];
++                let [red, green, blue, alpha] = below.map(f64::from);
++                c.clear_color = ClearColor {
++                    red,
++                    green,
++                    blue,
++                    alpha,
++                };
++                c.store_action = StoreAction::MultisampleResolve;
++                c.resolve_texture = Some(into.clone());
++                c.resolve_depth_plane = plane;
++                if beside {
++                    p.depth_attachment.texture = Some(made(PixelFormat::Depth32Float));
++                    p.depth_attachment.load_action = LoadAction::Clear;
++                    p.depth_attachment.store_action = StoreAction::DontCare;
++                }
++                let mut checked = crate::pass::Pass::default();
++                (checked.check(device.core(), &p))
++                    .unwrap_or_else(|error| panic!("{what}: {error}"));
++                assert_eq!(checked.discard.color(0), !behind, "{what}: the samples");
++                assert_eq!(checked.discard.depth, beside, "{what}: the depth");
++                let command_buffer = queue.command_buffer().expect("a command buffer");
++                log_begins();
++                let mut e = (command_buffer.render_command_encoder(&p))
++                    .unwrap_or_else(|error| panic!("{what}: {error}"));
++                assert_eq!(e.stores_deferred(), beside || !behind, "{what}: deferred");
++                ok(e.set_render_pipeline_state(&state));
++                ok(e.set_vertex_buffer(Some(&positions), 0, 0));
++                ok(e.set_vertex_buffer(Some(&colors), 0, 1));
++                ok(e.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
++                e.end_encoding();
++                let begins = device.core().render_passes.begins();
++                ran(&what, &command_buffer);
++                let store = if behind {
++                    "clear/store"
++                } else {
++                    "clear/discard"
++                };
++                for begun in &begins {
++                    assert_eq!(begun.split(' ').nth(1), Some(store), "{what}: {begins:?}");
++                }
++                println!("{what}: behind {behind}, begins {begins:?}");
++                check(&what, below);
++            }
++        }
++    }
++
++    /// The module's `BGR10_XR_sRGB` samples, whose resolve a draw behind the rendering makes.
++    #[test]
++    fn every_device_stores_the_samples_a_draw_resolves_behind_the_rendering() {
++        use crate::tests::draw::on_device::GREEN;
++        let srgb = PixelFormat::BGR10XRSRGB;
++        let body = |name: &str, _: &Instance, device: Device| {
++            if four(name, &device, PixelFormat::BGR10XR).is_err() {
++                return;
++            }
++            let into = target(&device, srgb, TextureUsage::RENDER_TARGET);
++            // `384 + 510 e` of each channel's encoded value `e`, blue in the low bits.
++            let word = |[red, green, blue, _]: [f32; 4]| {
++                let [blue, green, red] = [blue, green, red].map(|e| 384 + 510 * e as u32);
++                blue | green << 10 | red << 20
++            };
++            let check = |what: &str, below: [f32; 4]| {
++                for (at, texel) in read_at(&into, SIDE, 4, 0, 0).chunks(4).enumerate() {
++                    let got = u32::from_le_bytes(texel.try_into().expect("four bytes"));
++                    let (x, y) = (at as u32 % SIDE, at as u32 / SIDE);
++                    let expected = word(if y < SIDE / 2 { GREEN } else { below });
++                    assert_eq!(got & 0x3fff_ffff, expected, "{what}: ({x}, {y})");
++                }
++            };
++            stored_for_the_resolve(name, &device, srgb, (&into, 0), |_| true, check);
++        };
++        each_device(body);
++        each_device_with(transient_options, body);
++    }
++
++    /// The module's samples resolved into a plane of a 3D texture: by the resolve command behind
++    /// the rendering, but where the row `DriverBug::PlaneResolve` stands or the samples lie in
++    /// transient memory, which no command reads.
++    #[test]
++    fn every_device_stores_the_samples_the_command_resolves_into_a_plane() {
++        use crate::tests::draw::on_device::{texels, GREEN};
++        const PLANES: u32 = 4;
++        let format = PixelFormat::RGBA8Unorm;
++        let body = |name: &str, _: &Instance, device: Device| {
++            let mut td = TextureDescriptor::new(TextureType::Type3D, format, SIDE, SIDE);
++            td.depth = PLANES;
++            td.usage = TextureUsage::RENDER_TARGET;
++            td.storage_mode = StorageMode::Shared;
++            let volume = (device.new_texture_for_views(&td))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let command = !device.core().has_bug(DriverBug::PlaneResolve);
++            let behind = |samples: &Texture| {
++                let usage = samples.object().image_usage();
++                command && !usage.contains(vk::ImageUsageFlags::TRANSIENT_ATTACHMENT)
++            };
++            let check = |what: &str, below: [f32; 4]| {
++                let region = Region {
++                    origin: [0; 3],
++                    size: [SIDE, SIDE, PLANES],
++                };
++                let (row, image) = (SIDE as usize * 4, (SIDE * SIDE * 4) as usize);
++                let mut got = vec![0xee; image * PLANES as usize];
++                (volume.get_bytes(&mut got, row as u64, image as u64, region, 0, 0))
++                    .expect("get_bytes");
++                let drawn = texels(|_, y| if y < SIDE / 2 { GREEN } else { below });
++                for (plane, got) in got.chunks(image).enumerate() {
++                    if plane == 1 {
++                        assert!(got == drawn, "{what}: the resolved plane");
++                    } else {
++                        assert!(got.iter().all(|&b| b == 0), "{what}: plane {plane}");
++                    }
++                }
++            };
++            stored_for_the_resolve(name, &device, format, (&volume, 1), behind, check);
++        };
++        each_device(body);
++        each_device_with(transient_options, body);
++        // The rendering's own resolve, as `every_device_resolves_into_the_planes_of_a_3d_texture`
++        // asks it.
++        if cfg!(m2v_cpu_icd) {
++            each_device_with(plane_row, body);
++        }
++    }
++
+     /// A `Memoryless` 4-sample attachment keeps what its encoder rendered across a rendering the
+     /// encoder ends and begins again, as Metal keeps a memoryless attachment's contents for its
+     /// whole render encoder. Cleared to opaque black, its top half is drawn green; then a draw
 diff --git a/crates/metal2vulkan-runtime/src/tests/transient_resolve.rs b/crates/metal2vulkan-runtime/src/tests/transient_resolve.rs
 index bbf13753b2ce45041f71bb271020529b8aec4567..ec26892f60940bb2ed9480f9f692206639ceb731 100644
 --- a/crates/metal2vulkan-runtime/src/tests/transient_resolve.rs
@@ -872,7 +1069,7 @@ index bbf13753b2ce45041f71bb271020529b8aec4567..ec26892f60940bb2ed9480f9f6922066
                          let z = if !depth {
                              "none"
 diff --git a/crates/metal2vulkan-runtime/src/tests/visibility.rs b/crates/metal2vulkan-runtime/src/tests/visibility.rs
-index d01b2aaf2da809bbb332b3c7c7b37be3e1972cf6..d28cde91843d6bb7da74d7a3342d19db7b72fec9 100644
+index d01b2aaf2da809bbb332b3c7c7b37be3e1972cf6..a780ba0aaaccdb1d94fd9f62662dd657bf46c6e8 100644
 --- a/crates/metal2vulkan-runtime/src/tests/visibility.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/visibility.rs
 @@ -32,9 +32,9 @@ mod on_device {
@@ -888,14 +1085,15 @@ index d01b2aaf2da809bbb332b3c7c7b37be3e1972cf6..d28cde91843d6bb7da74d7a3342d19db
      };
      use ash::vk;
      use metal2vulkan_devtools::engine_dir;
-@@ -482,6 +482,72 @@ mod on_device {
+@@ -482,6 +482,80 @@ mod on_device {
          });
      }
  
 +    /// A pass that keeps no depth records its draws in a secondary command buffer, its final
-+    /// stores decided at its end. A mode's queries begin and end in that secondary: each word
-+    /// counts its mode's draws, before and across an interruption, of a mode with no draw and of
-+    /// the one open at the encoder's end.
++    /// stores decided at its end, but where the driver's dynamic renderings record inline
++    /// (`DriverBug::SecondaryInDynamicRendering`). A mode's queries begin and end in that
++    /// secondary: each word counts its mode's draws, before and across an interruption, of a mode
++    /// with no draw and of the one open at the encoder's end.
 +    #[test]
 +    fn every_device_counts_the_draws_of_a_pass_that_keeps_no_depth() {
 +        let library = examples();
@@ -908,6 +1106,9 @@ index d01b2aaf2da809bbb332b3c7c7b37be3e1972cf6..d28cde91843d6bb7da74d7a3342d19db
 +            let usage = TextureUsage::RENDER_TARGET;
 +            let color = target(&device, PixelFormat::RGBA8Unorm, usage);
 +            let depth = target(&device, PixelFormat::Depth32Float, usage);
++            // A driver whose dynamic renderings record inline keeps the ordinary stores.
++            let bug = crate::floor::DriverBug::SecondaryInDynamicRendering;
++            let secondary = device.core().use_inputs(1) || !device.core().has_bug(bug);
 +            let queue = device.new_command_queue(4).expect("a queue");
 +            let ok = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
 +            let (counting, boolean) = (
@@ -940,7 +1141,11 @@ index d01b2aaf2da809bbb332b3c7c7b37be3e1972cf6..d28cde91843d6bb7da74d7a3342d19db
 +                if interrupted {
 +                    ok(e.interrupt_for_test());
 +                }
-+                assert_eq!(e.stores_deferred(), !interrupted, "{name}: the stores");
++                assert_eq!(
++                    e.stores_deferred(),
++                    secondary && !interrupted,
++                    "{name}: the stores"
++                );
 +                draw(&mut e, TOP);
 +                ok(e.set_visibility_result_mode(counting, 24));
 +                ok(e.set_visibility_result_mode(VisibilityResultMode::Disabled, 0));

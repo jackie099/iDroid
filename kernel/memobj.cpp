@@ -1436,10 +1436,26 @@ void abort_cow_guard(uint64_t addr, uint64_t len) {
   }
 }
 
+// Writes the guest's [src, src + len) at `off` of a new snapshot's file. Through a mapping of the
+// file each page takes a fault, in which the file system finds the page its room on the disk: twice
+// the time. False if not all of it went (a page that cannot be read, a full disk): the caller then
+// copies through a mapping, which looks at such a page by itself.
+bool write_snapshot(int fd, uint64_t off, uint64_t src, uint64_t len) {
+  while (len) {
+    const ssize_t n = pwrite(fd, reinterpret_cast<const void*>(src), len, static_cast<off_t>(off));
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) return false;
+    off += static_cast<uint64_t>(n);
+    src += static_cast<uint64_t>(n);
+    len -= static_cast<uint64_t>(n);
+  }
+  return true;
+}
+
 // Only absent private-anonymous pages are known zeros. Keep those holes in a fresh
-// backing; present AND swapped pages still take the normal fault-tolerant byte copy.
+// backing; present AND swapped pages are written like a full copy's.
 // A failed lookup or a changed guard/mapping leaves the caller its full-copy fallback.
-bool copy_sparse_snapshot(void* dst, uint64_t src, uint64_t len, int idx, const MapInfo& mi) {
+bool copy_sparse_snapshot(int fd, uint64_t src, uint64_t len, const MapInfo& mi) {
   const auto anonymous = [](const MapInfo& m) {
     return !m.shared && (!m.path[0] || !strncmp(m.path, "[anon:", 6));
   };
@@ -1479,7 +1495,8 @@ bool copy_sparse_snapshot(void* dst, uint64_t src, uint64_t len, int idx, const 
       size_t end = i + 1;
       while (end < count && (pages[end] & kPopulated)) ++end;
       const uint64_t off = (base + i) * page;
-      safe_copy_from_guest(static_cast<uint8_t*>(dst) + off, src + off, (end - i) * page, idx);
+      ok = write_snapshot(fd, off, src + off, (end - i) * page);
+      if (!ok) break;
       i = end;
     }
     base += count;
@@ -2305,12 +2322,16 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
       int fd = new_backing(size, &idx, /*immutable=*/true);
       if (fd >= 0) {
         bool guarded = uniform_src && !mi.shared && begin_cow_guard(src, size, src_prot);
-        void* tmp = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        if (tmp != MAP_FAILED) {
-          if (!guarded || !copy_sparse_snapshot(tmp, src, size, idx, mi))
+        bool filled = (guarded && copy_sparse_snapshot(fd, src, size, mi)) || write_snapshot(fd, 0, src, size);
+        if (!filled) {
+          void* tmp = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+          if (tmp != MAP_FAILED) {
             safe_copy_from_guest(tmp, src, size, idx);
-          munmap(tmp, size);
-
+            munmap(tmp, size);
+            filled = true;
+          }
+        }
+        if (filled) {
           bool src_mapped = guarded && commit_cow_guard(src, size, idx, fd, src_prot);
 
           bool dst_ok = false;
@@ -2570,21 +2591,24 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
       }
     }
 
-    void* tmp = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (tmp == MAP_FAILED) {
-      if (guarded) abort_cow_guard(addr, len);
-      close(fd);
-      discard_new_entry(idx);
-      return 6;
-    }
     int kr = 0;
-    if (want_copy) {
-      if (!guarded || !copy_sparse_snapshot(tmp, addr, len, idx, src_mi))
+    const bool written = want_copy && ((guarded && copy_sparse_snapshot(fd, addr, len, src_mi)) ||
+                                       write_snapshot(fd, 0, addr, len));
+    if (!written) {
+      void* tmp = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+      if (tmp == MAP_FAILED) {
+        if (guarded) abort_cow_guard(addr, len);
+        close(fd);
+        discard_new_entry(idx);
+        return 6;
+      }
+      if (want_copy) {
         kr = stage_source(tmp, addr, len);
-    } else {
-      safe_copy_from_guest(tmp, addr, len, idx);
+      } else {
+        safe_copy_from_guest(tmp, addr, len, idx);
+      }
+      munmap(tmp, len);
     }
-    munmap(tmp, len);
     if (kr) {
       if (guarded) abort_cow_guard(addr, len);
       close(fd);

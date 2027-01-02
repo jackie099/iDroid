@@ -16,6 +16,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <ucontext.h>
 #include <sys/uio.h>
@@ -2492,7 +2493,8 @@ int main() {
     }
 
     // 14g. Unmapped error paths in make_entry(VM_COPY) and vm_copy() (tmp == MAP_FAILED)
-    //      free and unlink the backing entry immediately without leaving an orphan file.
+    //      free and unlink the backing entry immediately without leaving an orphan file. Only a
+    //      source with pages that cannot be read takes that mapping: one past its file's end.
     proc::g_host_pids_hook = nullptr;
     struct rlimit orig_as {};
     const uint64_t vm_now = read_vm_size_bytes();
@@ -2500,8 +2502,11 @@ int main() {
       constexpr uint64_t kErrLen = 64ull << 20;
       const uint64_t err_src = 0x510000000ull;
       const uint64_t err_dst = 0x520000000ull;
+      const int empty = static_cast<int>(syscall(SYS_memfd_create, "empty-source", 1 /*MFD_CLOEXEC*/));
+      if (empty < 0) fatal("orphan gc: no empty file");
       void* ms = mmap(reinterpret_cast<void*>(err_src), kErrLen, PROT_READ | PROT_WRITE,
-                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+                      MAP_PRIVATE | MAP_NORESERVE | MAP_FIXED, empty, 0);
+      close(empty);
       void* md = mmap(reinterpret_cast<void*>(err_dst), kErrLen, PROT_READ | PROT_WRITE,
                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
       if (ms != MAP_FAILED && md != MAP_FAILED) {

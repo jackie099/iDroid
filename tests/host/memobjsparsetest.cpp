@@ -8,6 +8,7 @@
 enum class PageRead { kNormal, kDenied, kInterruptedShort, kError, kSwap, kWriter, kFileRemap };
 static PageRead page_read = PageRead::kNormal;
 static int pagemap_fd = -1, pagemap_calls = 0, replacement_fd = -1;
+static uint64_t written_bytes = 0;  // what snapshots took without a mapping of their file
 static uint64_t source_addr = 0, source_len = 0, host_page = 0;
 static bool changed_source = false;
 
@@ -72,15 +73,23 @@ static ssize_t snapshot_pread(int fd, void* bytes, size_t size, off_t off) {
   return n;
 }
 
+static ssize_t snapshot_pwrite(int fd, const void* bytes, size_t size, off_t off) {
+  const ssize_t n = ::pwrite(fd, bytes, size, off);
+  if (n > 0) written_bytes += static_cast<uint64_t>(n);
+  return n;
+}
+
 // Interpose only this translation unit, without a production hook.
 #define open snapshot_open
 #define pread snapshot_pread
+#define pwrite snapshot_pwrite
 #ifndef MEMOBJ_SPARSE_SOURCE
 #define MEMOBJ_SPARSE_SOURCE "../../kernel/memobj.cpp"
 #endif
 #include MEMOBJ_SPARSE_SOURCE
 #undef open
 #undef pread
+#undef pwrite
 
 static bool readable_pagemap(uint64_t addr, uint64_t page) {
   int fd = snapshot_open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
@@ -147,6 +156,7 @@ int main(int argc, char**) {
       pagemap_fd = -1;
       pagemap_calls = 0;
       changed_source = false;
+      written_bytes = 0;
       if (mmap(reinterpret_cast<void*>(src), len, PROT_READ | PROT_WRITE,
                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
         fatal("map sparse snapshot source");
@@ -196,6 +206,8 @@ int main(int argc, char**) {
           (mode == PageRead::kNormal || mode == PageRead::kInterruptedShort || mode == PageRead::kSwap))
         check(allocated < len / 4, entry ? "VM_COPY keeps untouched anonymous holes sparse"
                                         : "vm_copy keeps untouched anonymous holes sparse");
+      if (pagemap_ok && bounded_holes && mode == PageRead::kNormal && entry)
+        check(written_bytes == 3 * hpage, "a sparse copy writes the pages that are there, and no more");
       if (mode != PageRead::kNormal)
         check(pagemap_calls > 0, "fallback/classification control reached real pagemap boundary");
       if (mode == PageRead::kError || mode == PageRead::kInterruptedShort)

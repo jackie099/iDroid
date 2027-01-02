@@ -3,7 +3,8 @@
 // Host test of consuming com.apple.sandbox.container tokens (kernel/bsd.cpp calls 5 and 6):
 // the first token assigns a process's own container; a second valid token for another app's
 // container keeps the original own container, acts only as a sandbox extension, and leaves a
-// third container denied. Also call 0x43, whether a process is expected to have a container.
+// third container denied. Also call 0x43, whether a process is expected to have a container, and
+// what an exec gives a program of iOS's own by its entitlements.
 //   scripts/test-host.sh
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -28,7 +29,9 @@
 namespace idroid {
 uint32_t g_log_mask = 0;
 char g_exe_path[1024];
+static int g_logged;  // lines
 void logf(const char* fmt, ...) {
+  ++g_logged;
   va_list ap;
   va_start(ap, fmt);
   vfprintf(stderr, fmt, ap);
@@ -45,8 +48,27 @@ void logf(const char* fmt, ...) {
 }
 }  // namespace idroid
 
+// The program that on_exec() reads the signature of: one that holds Safari's storage class and names
+// g_exceptions folders of its own (a system group container, and folders of another app's
+// container), or none.
+static bool g_claims_safari, g_ios_program;
+static int g_exceptions;
+
 namespace idroid::trap {
-bool entitlement(const char*, const char*, char*, size_t) { return false; }
+bool entitlement(const char*, const char* key, char*, size_t) {
+  return g_claims_safari && !strcmp(key, "com.apple.private.security.storage.Safari");
+}
+int entitlement_strings(const char*, const char* key, char* out, size_t cap) {
+  if (strcmp(key, "com.apple.security.exception.files.absolute-path.read-write")) return 0;
+  size_t used = 0;
+  for (int i = 0; i < g_exceptions; ++i) {
+    if (cap - used < 64) return i;
+    used += 1 + (i ? snprintf(out + used, cap - used, "/var/mobile/Containers/Data/Application/D/%d", i)
+                   : snprintf(out + used, cap - used, "/var/containers/Shared/SystemGroup/systemgroup.com.apple.a"));
+  }
+  return g_exceptions;
+}
+bool ios_system_program(const char*) { return g_ios_program; }
 // Checked, as the kernel's: a bad or read-only pointer fails instead of faulting.
 bool copy_in(void* dst, uint64_t src, size_t n) {
   iovec local{dst, n}, remote{reinterpret_cast<void*>(src), n};
@@ -191,6 +213,56 @@ static void check_non_own_container_tokens(int32_t pid, const char* app_data_con
   }
 }
 
+// In a container, as an app is: iOS's own app gets what its signature names, and an installed app
+// that names the same gets nothing, nor does a program it execs in place, whatever that one calls
+// itself (idroid-installd signs only main executables anew).
+static void check_entitled_programs(int32_t pid, const char* container) {
+  static constexpr char kTabs[] = "/private/var/mobile/Library/Safari/SafariTabs.db";
+  static constexpr char kGroup[] = "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.a/a.plist";
+  static constexpr char kNamed[] = "/private/var/mobile/Containers/Data/Application/D/1/a";
+  static constexpr char kApp[] = "/private/var/containers/Bundle/Application/UUID-X/X.app/X";
+  static constexpr char kHelper[] = "/private/var/containers/Bundle/Application/UUID-X/X.app/helper";
+  check(proc::set_container(pid, container) && proc::assume_identity(501, 501) == 0,
+        "a container and the mobile identity for the entitled programs");
+  g_ios_program = true;
+  sandbox::on_exec("/Applications/MobileNotes.app/MobileNotes");
+  check(sandbox::guest_path_denied(kTabs, false), "iOS's app without Safari's storage class is refused its tabs");
+  check(sandbox::guest_path_denied(kGroup, false) && sandbox::guest_path_denied(kNamed, false),
+        "and a system group container and another app's, which it does not name");
+  g_claims_safari = true;
+  g_exceptions = 2;
+  sandbox::on_exec("/Applications/MobileSafari.app/MobileSafari");
+  check(!sandbox::guest_path_denied(kTabs, true), "iOS's app that holds Safari's storage class writes its tabs");
+  check(sandbox::guest_path_denied("/private/var/mobile/Library/SMS/sms.db", false), "and is refused the messages");
+  check(!sandbox::guest_path_denied(kGroup, true), "it writes the system group container its exception names");
+  check(!sandbox::guest_path_denied(kNamed, true), "and the folder of another app's container");
+  check(sandbox::guest_path_denied("/private/var/mobile/Containers/Data/Application/D/2", false),
+        "and is refused the rest of that container");
+  int logged = g_logged;
+  g_exceptions = 250;
+  sandbox::on_exec("/Applications/MobileSafari.app/MobileSafari");
+  check(g_logged == logged, "250 exceptions find room");
+  g_exceptions = 300;
+  sandbox::on_exec("/Applications/MobileSafari.app/MobileSafari");
+  check(g_logged == logged + 300 + 1 - sandbox::kMaxExtensions, "of 300, each that finds none is logged");
+  g_exceptions = 2;
+  g_ios_program = false;
+  sandbox::on_exec(kApp);
+  check(sandbox::guest_path_denied(kTabs, false), "an installed app that names the class is refused");
+  check(sandbox::guest_path_denied(kGroup, false) && sandbox::guest_path_denied(kNamed, false),
+        "and what its exceptions name");
+  g_ios_program = true;
+  sandbox::on_exec(kHelper);
+  check(sandbox::guest_path_denied(kTabs, false) && sandbox::guest_path_denied(kGroup, false) &&
+            sandbox::guest_path_denied(kNamed, false),
+        "so is the program it execs, whatever that one says it is");
+  g_claims_safari = g_ios_program = false;
+  g_exceptions = 0;
+  sandbox::on_exec("");
+  check(proc::assume_identity(proc::kAuthIdNone, proc::kAuthIdNone) == 0 && proc::set_container(pid, nullptr),
+        "no container and root again after the entitled programs");
+}
+
 int main() {
   static constexpr char kAppA[] = "/private/var/mobile/Containers/Data/Application/UUID-A";
   static constexpr char kAppB[] = "/private/var/mobile/Containers/Data/Application/UUID-B";
@@ -212,6 +284,7 @@ int main() {
   check_container_expected(pid, kAppC);
   check_bootstrap_tools();
   check_non_own_container_tokens(pid, kAppA);
+  check_entitled_programs(pid, kAppC);
 
   // First container token assigns the process's own container.
   int64_t h_a = -1;

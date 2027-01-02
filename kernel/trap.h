@@ -98,6 +98,8 @@ void necp_reset(NecpReset how);
 bool entitlement(const char* guest_path, const char* key, char* out, size_t cap);
 // Every string of a string or list-of-strings entitlement, each ending in NUL in out: how many.
 int entitlement_strings(const char* guest_path, const char* key, char* out, size_t cap);
+// Whether the program is taken for one of iOS's own (codesign_parse::is_ios_system_program).
+bool ios_system_program(const char* guest_path);
 // Code-signature metadata and raw XML entitlements (without the 8-byte 0xfade7171 blob
 // header) for Quarantine call 182 (responsibility_get_attribution_for_audittoken).
 struct ResponsibilityCodeInfo {

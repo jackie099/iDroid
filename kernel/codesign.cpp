@@ -384,7 +384,7 @@ bool entitlement(const char* guest_path, const char* key, char* out, size_t cap)
 
 // Every string of an entitlement that is a string or a list of strings, one after another in
 // out, each ending in NUL; how many there are (0 when it is absent or of another kind). A string
-// that does not fit whole ends the list.
+// that does not fit whole ends the list, and the log says so.
 int entitlement_strings(const char* guest_path, const char* key, char* out, size_t cap) {
   if (cap) out[0] = 0;
   proc::ExecImage img;
@@ -415,7 +415,10 @@ int entitlement_strings(const char* guest_path, const char* key, char* out, size
     const char* e = static_cast<const char*>(memmem(p, static_cast<size_t>(end - p), "</string>", 9));
     if (!e) break;
     size_t len = static_cast<size_t>(e - p);
-    if (used + len + 1 > cap) break;
+    if (used + len + 1 > cap) {
+      logf("ikernel: %s: only the first %d strings of its entitlement %s fit", guest_path, count, key);
+      break;
+    }
     memcpy(out + used, p, len);
     out[used + len] = 0;
     used += len + 1;
@@ -424,6 +427,15 @@ int entitlement_strings(const char* guest_path, const char* key, char* out, size
     if (!list) break;
   }
   return count;
+}
+
+bool ios_system_program(const char* guest_path) {
+  proc::ExecImage img;
+  char own[path::kMax];
+  const bool self = proc::image_of(proc::self_pid(), own, sizeof own, &img) && strcmp(own, guest_path) == 0;
+  Hold lock(g_sig_mu);
+  const Sig* s = sig_of(guest_path, self ? &img : nullptr);
+  return s && codesign_parse::is_ios_system_program(guest_path, s->parsed);
 }
 
 bool responsibility_code_info(int32_t pid, ResponsibilityCodeInfo* out) {

@@ -408,31 +408,39 @@ inline bool extract_shared_container_root(const char* guest_path, char* out, siz
          app_id_under(norm, kVarSystemGroup, sizeof kVarSystemGroup - 1, out, cap);
 }
 
-// User data that iOS keeps outside every container. No app reaches these by path; the services
-// that own them (the message store, Contacts, Photos, cfprefsd) answer on its behalf.
-inline const char* const* protected_user_data_paths(size_t& count) {
-  static constexpr const char* kPaths[] = {
-      "/private/var/mobile/Library/SMS",
-      "/private/var/mobile/Library/AddressBook",
-      "/private/var/mobile/Library/CallHistoryDB",
-      "/private/var/mobile/Library/Calendar",
-      "/private/var/mobile/Library/Notes",
-      "/private/var/mobile/Library/Mail",
-      "/private/var/mobile/Library/Safari",
-      "/private/var/mobile/Library/Accounts",
-      "/private/var/mobile/Library/Preferences",
-      "/private/var/mobile/Media/DCIM",
+// User data that iOS keeps outside every container. No installed app reaches these by path; the
+// services that own them (the message store, Contacts, Photos, cfprefsd) answer on its behalf.
+// iOS's own apps do reach theirs (Safari its tabs, Messages its drafts, Notes its database), and
+// their signatures name what: com.apple.private.security.storage.CLASS, the right to data of that
+// storage class, and for the contacts com.apple.Contacts.database-allow, by which
+// AddressBook.framework opens the database in the process itself.
+struct ProtectedUserData {
+  const char* path;
+  const char* entitlement;  // what opens it to a program of iOS's own; null where nothing known does
+};
+inline const ProtectedUserData* protected_user_data(size_t& count) {
+  static constexpr ProtectedUserData kData[] = {
+      {"/private/var/mobile/Library/SMS", "com.apple.private.security.storage.Messages"},
+      {"/private/var/mobile/Library/AddressBook", "com.apple.Contacts.database-allow"},
+      {"/private/var/mobile/Library/CallHistoryDB", "com.apple.private.security.storage.CallHistory"},
+      {"/private/var/mobile/Library/Calendar", "com.apple.private.security.storage.Calendar"},
+      {"/private/var/mobile/Library/Notes", "com.apple.private.security.storage.Notes"},
+      {"/private/var/mobile/Library/Mail", "com.apple.private.security.storage.Mail"},
+      {"/private/var/mobile/Library/Safari", "com.apple.private.security.storage.Safari"},
+      {"/private/var/mobile/Library/Accounts", nullptr},
+      {"/private/var/mobile/Library/Preferences", nullptr},
+      {"/private/var/mobile/Media/DCIM", "com.apple.private.security.storage.Photos"},
   };
-  count = sizeof kPaths / sizeof kPaths[0];
-  return kPaths;
+  count = sizeof kData / sizeof kData[0];
+  return kData;
 }
 
 inline bool is_protected_user_data_path(const char* canonical_guest_path) {
   if (!canonical_guest_path) return false;
   size_t count = 0;
-  const char* const* paths = protected_user_data_paths(count);
+  const ProtectedUserData* data = protected_user_data(count);
   for (size_t i = 0; i < count; ++i) {
-    if (path_within(canonical_guest_path, paths[i])) return true;
+    if (path_within(canonical_guest_path, data[i].path)) return true;
   }
   return false;
 }
@@ -588,11 +596,49 @@ class ExtensionTable {
   size_t count_ = 0;
 };
 
-// A temporary-exception path entitlement opens another app's container to its holder (as on
-// macOS, where NotificationCenter's "/" lets it read the timelines widget extensions keep in their
-// containers' Data/SystemData), but not /private/var/{Keychains,keybags}.
+// A path that an entitlement names is open to its holder whatever it is: user data, another app's
+// container or bundle, a system group container. So it is on macOS, where NotificationCenter's "/"
+// (a temporary-exception) lets it read the timelines widget extensions keep in their containers'
+// Data/SystemData. Only /private/var/{Keychains,keybags} stay closed.
 inline bool exception_grants_allow(const ExtensionTable* grants, const char* canonical_path, bool need_write) {
   return grants && !is_protected_keychain_path(canonical_path) && grants->allows(canonical_path, need_write);
+}
+
+// The paths a program of iOS's own holds by its entitlements, each given to grant(access, path):
+// the user data it holds the entitlement of (ProtectedUserData), and the files its sandbox
+// exceptions name, absolute or relative to the user's home. `system_program` is whether it is taken
+// for one (codesign_parse::is_ios_system_program): any other that names the same keys gets nothing.
+// has(key) is whether the signature holds the entitlement, strings(key, out, cap) its strings as
+// trap::entitlement_strings gives them.
+template <typename Has, typename Strings, typename Grant>
+void system_program_grants(bool system_program, Has has, Strings strings, Grant grant) {
+  if (!system_program) return;
+  size_t count = 0;
+  const ProtectedUserData* data = protected_user_data(count);
+  for (size_t i = 0; i < count; ++i) {
+    if (data[i].entitlement && has(data[i].entitlement)) grant(Access::kReadWrite, data[i].path);
+  }
+  static constexpr struct {
+    const char* key;
+    Access access;
+    const char* base;
+  } kExceptions[] = {
+      {"com.apple.security.exception.files.absolute-path.read-only", Access::kReadOnly, ""},
+      {"com.apple.security.exception.files.absolute-path.read-write", Access::kReadWrite, ""},
+      {"com.apple.security.exception.files.home-relative-path.read-only", Access::kReadOnly, "/private/var/mobile"},
+      {"com.apple.security.exception.files.home-relative-path.read-write", Access::kReadWrite, "/private/var/mobile"},
+  };
+  char paths[16384];  // on the stack of a trap, which has 248 KiB
+  for (const auto& e : kExceptions) {
+    const int n = strings(e.key, paths, sizeof paths);
+    const char* p = paths;
+    for (int i = 0; i < n; ++i, p += strlen(p) + 1) {
+      char full[kMaxPathLen];
+      if (p[0] != '/') continue;
+      const int len = snprintf(full, sizeof full, "%s%s", e.base, p);
+      if (len < static_cast<int>(sizeof full)) grant(e.access, full);
+    }
+  }
 }
 
 struct PolicyContext {
@@ -603,13 +649,14 @@ struct PolicyContext {
   // when it has one: another app's bundle is not the caller's to write.
   const char* self_bundle = nullptr;
   const ExtensionTable* extensions = nullptr;
-  // The paths its executable's App Sandbox temporary-exception entitlements give it
-  // (com.apple.security.temporary-exception.files.absolute-path.read-only/read-write), until exec.
+  // The paths its executable's entitlements give it, until exec: App Sandbox's
+  // com.apple.security.temporary-exception.files.absolute-path.read-only/read-write, and for a
+  // program of iOS's own what system_program_grants() takes from its signature.
   const ExtensionTable* grants = nullptr;
 };
 
 // Returns true when `guest_path` is a protected target (another app's Data container or bundle,
-// /private/var/{Keychains,keybags}, the user-data trees listed in protected_user_data_paths, a
+// /private/var/{Keychains,keybags}, the user-data trees listed in protected_user_data, a
 // system group container, or /Applications for "file-test-existence" probes) relative to
 // `self_container` and `self_bundle`, writing the normalized target path into `norm_out`.
 // Returns false when the path is unrestricted (own container, own bundle, an app group, and
@@ -659,8 +706,8 @@ inline bool target_requires_extension(const char* self_container, const char* gu
 // never denied here. Containerized apps may freely access their own container, an app group,
 // and system paths, but are denied direct access to another app's Data container, a system group
 // container, the user's own data (messages, contacts, photos and the rest of
-// protected_user_data_paths), or /private/var/{Keychains,keybags} unless covered by a consumed
-// sandbox extension.
+// protected_user_data), or /private/var/{Keychains,keybags} unless covered by a consumed
+// sandbox extension or by its executable's entitlements (PolicyContext::grants).
 // "file-test-existence" probes additionally treat /Applications as restricted.
 inline bool should_deny_path(const PolicyContext& ctx, const char* guest_path, bool need_write,
                              bool test_existence = false) {

@@ -719,6 +719,31 @@ inline bool is_platform_binary(const char* guest_path, const ParsedSig& sig) {
   return true;
 }
 
+// Whether guest_path is taken for a program of the system itself, which gets what its signature
+// names. Nothing here checks who signed a program, and anybody can sign one of their own with any
+// entitlement, so this goes by where a program is: on the system volume, in /Applications, or, for
+// a removable system app (tools/fwprep, stageSystemApps), in a bundle container with no team and a
+// com.apple. identifier. Narrower than is_platform_binary(), which also answers for a jailbreak's
+// tools. It relies on idroid-installd, which signs the main executables of an installed app anew,
+// with the team IDROIDAPPS and entitlements of its own choosing, and is no proof of who made a
+// program. Another program of a bundle keeps the signature it came with, so a caller has to ask
+// what ran in the process before (sandbox.cpp, g_ios_programs_only). iOS only: anybody's app can be
+// in macOS's /Applications.
+inline bool is_ios_system_program(const char* guest_path, const ParsedSig& sig) {
+  if (!guest_path) return false;
+  std::string_view path(guest_path);
+  if (path.find("/../") != std::string_view::npos) return false;  // not where it seems to be
+  if (is_system_binary_path(guest_path)) return true;
+  if (sig.team[0]) return false;
+  if (path.starts_with("/private/")) path.remove_prefix(8);
+  if (path.starts_with("/Applications/")) return true;
+  constexpr std::string_view kBundles = "/var/containers/Bundle/Application/";
+  if (!path.starts_with(kBundles)) return false;
+  path.remove_prefix(kBundles.size());
+  return !is_roothide_dir_name(path.substr(0, path.find('/'))) &&
+         std::string_view(sig.ident).starts_with("com.apple.");
+}
+
 inline uint32_t status_flags_for(const char* guest_path, const ParsedSig& sig) {
   return is_platform_binary(guest_path, sig) ? (kCsBaseFlags | kCsPlatformBinary) : kCsBaseFlags;
 }

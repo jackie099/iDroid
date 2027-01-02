@@ -269,6 +269,134 @@ static void test_extension_table_and_policy() {
           return !sb::should_deny_path(root, "/private/var/mobile/Library/SMS/sms.db", false);
         }());
 
+  // iOS's own apps are in containers too, and reach the user data that their signature holds the
+  // entitlement of (Safari its tabs), and the files their sandbox exceptions name. An app from
+  // elsewhere can name the same keys, as nothing checks who signed it, and gets nothing.
+  {
+    namespace cp = idroid::trap::codesign_parse;
+    struct Claim {
+      const char* key;
+      const char* value;  // null for <true/>
+    };
+    static constexpr Claim kClaims[] = {
+        {"com.apple.private.security.storage.Safari", nullptr},
+        {"com.apple.Contacts.database-allow", nullptr},
+        {"com.apple.security.exception.files.home-relative-path.read-only", "/Library/Notes/a.plist"},
+        {"com.apple.security.exception.files.home-relative-path.read-write", "/Library/Calendar/"},
+        {"com.apple.security.exception.files.home-relative-path.read-write", "/Media"},
+        {"com.apple.security.exception.files.absolute-path.read-only",
+         "/private/var/mobile/Library/Preferences/com.apple.a.plist"},
+        {"com.apple.security.exception.files.absolute-path.read-write",
+         "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.a/"},
+        {"com.apple.security.exception.files.home-relative-path.read-only",
+         "/Containers/Data/Application/UUID-D/Library"},
+    };
+    auto grants_of = [&](const char* exe, const char* ident, const char* team, sb::ExtensionTable& grants) {
+      cp::ParsedSig sig{};
+      snprintf(sig.ident, sizeof sig.ident, "%s", ident);
+      snprintf(sig.team, sizeof sig.team, "%s", team);
+      grants.clear();
+      sb::system_program_grants(
+          cp::is_ios_system_program(exe, sig),
+          [](const char* key) {
+            for (const Claim& c : kClaims)
+              if (!strcmp(c.key, key)) return true;
+            return false;
+          },
+          [](const char* key, char* out, size_t cap) {
+            int n = 0;
+            for (const Claim& c : kClaims) {
+              if (!c.value || strcmp(c.key, key)) continue;
+              const int len = snprintf(out, cap, "%s", c.value) + 1;
+              out += len, cap -= static_cast<size_t>(len), ++n;
+            }
+            return n;
+          },
+          [&](sb::Access access, const char* path) { grants.add(access, path); });
+    };
+    auto grants = std::make_unique<sb::ExtensionTable>();
+    sb::PolicyContext app = ctx;
+    app.grants = grants.get();
+    const char* tabs = "/private/var/mobile/Library/Safari/SafariTabs.db";
+    grants_of("/Applications/MobileSafari.app/MobileSafari", "com.apple.mobilesafari", "", *grants);
+    check("system app writes the vault it holds the class of", !sb::should_deny_path(app, tabs, true));
+    check("system app reaches it via /var", !sb::should_deny_path(app, "/var/mobile/Library/Safari/SafariTabs.db", true));
+    check("system app reads a file its exception names",
+          !sb::should_deny_path(app, "/private/var/mobile/Library/Notes/a.plist", false));
+    check("a read-only exception does not write",
+          sb::should_deny_path(app, "/private/var/mobile/Library/Notes/a.plist", true));
+    check("an exception for a file opens no other one",
+          sb::should_deny_path(app, "/private/var/mobile/Library/Notes/b.plist", false));
+    check("system app opens the contacts database it is allowed",
+          !sb::should_deny_path(app, "/private/var/mobile/Library/AddressBook/AddressBook.sqlitedb", true));
+    check("system app writes the folder its exception names",
+          !sb::should_deny_path(app, "/private/var/mobile/Library/Calendar/Calendar.sqlitedb", true));
+    check("an exception for a folder opens the user data inside it",
+          !sb::should_deny_path(app, "/private/var/mobile/Media/DCIM/100APPLE/IMG_0001.HEIC", true));
+    check("system app reads the absolute path its exception names",
+          !sb::should_deny_path(app, "/private/var/mobile/Library/Preferences/com.apple.a.plist", false));
+    const char* group = "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.a/Library/a.plist";
+    const char* named = "/private/var/mobile/Containers/Data/Application/UUID-D/Library/a.plist";
+    check("system app writes the system group its exception names", !sb::should_deny_path(app, group, true));
+    check("system app is refused the system group beside it",
+          sb::should_deny_path(app, "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.b/a", false));
+    check("system app reads the folder of another app's container that its exception names",
+          !sb::should_deny_path(app, named, false));
+    check("and does not write it, as the exception is a read-only one", sb::should_deny_path(app, named, true));
+    check("and is refused the rest of that container",
+          sb::should_deny_path(app, "/private/var/mobile/Containers/Data/Application/UUID-D/Documents/a", false));
+    check("system app is refused what it does not name",
+          sb::should_deny_path(app, "/private/var/mobile/Library/SMS/sms.db", false));
+    check("system app is refused another app's container",
+          sb::should_deny_path(app, "/private/var/mobile/Containers/Data/Application/UUID-B/Documents/secret", false));
+    check("system app is refused the Keychains",
+          sb::should_deny_path(app, "/private/var/Keychains/keychain-2.db", false));
+    const char* bundle = "/private/var/containers/Bundle/Application/UUID-C/Notes.app/Notes";
+    grants_of(bundle, "com.apple.mobilenotes", "", *grants);
+    check("removable system app in a bundle container reaches its vault", !sb::should_deny_path(app, tabs, true));
+    grants_of(bundle, "com.apple.mobilenotes", "IDROIDAPPS", *grants);
+    check("installed app under a system app's name is refused", sb::should_deny_path(app, tabs, false));
+    grants_of(bundle, "com.example.app", "IDROIDAPPS", *grants);
+    check("installed app that names the class is refused", sb::should_deny_path(app, tabs, false));
+    check("installed app that names an exception is refused",
+          sb::should_deny_path(app, "/private/var/mobile/Library/Notes/a.plist", false));
+    check("installed app that names a system group is refused", sb::should_deny_path(app, group, false));
+    check("installed app that names another app's container is refused", sb::should_deny_path(app, named, false));
+    grants_of(bundle, "com.example.app", "", *grants);
+    check("app without a team that names the class is refused", sb::should_deny_path(app, tabs, false));
+    grants_of("/private/var/jb/Applications/Tool.app/Tool", "com.apple.tool", "", *grants);
+    check("a jailbreak's app that names the class is refused", sb::should_deny_path(app, tabs, false));
+    grants_of("/private/var/containers/Bundle/Application/.jbroot-000114514191980C/usr/bin/tool", "com.apple.tool",
+              "", *grants);
+    check("RootHide's tool that names the class is refused", sb::should_deny_path(app, tabs, false));
+    for (const char* dotted : {"/usr/../private/var/mobile/tool", "/Applications/../private/var/mobile/tool"}) {
+      grants_of(dotted, "com.apple.tool", "", *grants);
+      check("a path that leaves the system's folders by .. is refused", sb::should_deny_path(app, tabs, false));
+    }
+
+    // A long list of exceptions is taken whole.
+    grants->clear();
+    int given = 0;
+    sb::system_program_grants(
+        true, [](const char*) { return false; },
+        [](const char* key, char* out, size_t cap) {
+          if (strcmp(key, "com.apple.security.exception.files.home-relative-path.read-only")) return 0;
+          int n = 0;
+          for (size_t used = 0; n < 150; ++n) {
+            char one[64];
+            const size_t len = snprintf(one, sizeof one, "/Library/Preferences/com.apple.a-long-domain.%03d.plist", n) + 1;
+            if (used + len > cap) break;  // as trap::entitlement_strings
+            memcpy(out + used, one, len);
+            used += len;
+          }
+          return n;
+        },
+        [&](sb::Access access, const char* path) { grants->add(access, path), ++given; });
+    check("system app gets all of 150 exceptions",
+          given == 150 && !sb::should_deny_path(
+                              app, "/private/var/mobile/Library/Preferences/com.apple.a-long-domain.149.plist", false));
+  }
+
   // A system group container belongs to no app.
   check("system group denied",
         sb::should_deny_path(

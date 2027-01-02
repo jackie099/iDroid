@@ -144,6 +144,10 @@ int main() {
     h.take_parked(c, &answers);
     h.answer_parked(&answers, kIOReturnSuccess);
     assert(one.wait->fd == -1);
+    // With room again, so that only a connection that was shut refuses.
+    char taken[sizeof full];
+    while (recv(one.process, taken, sizeof taken, MSG_DONTWAIT) > 0) {
+    }
     assert(send(one.host, full, 1, MSG_DONTWAIT) < 0 && "the connection is shut");
   }
   Connection one;
@@ -186,6 +190,11 @@ class ParkedWait(unittest.TestCase):
         self.assertEqual(SOURCE.count(check), 1)
         self.run_harness(SOURCE.replace(check, 'if (c.wakes != rq.in[0]) return false;'),
                          message="a closed client's wait ends at once")
+
+    def test_a_connection_left_open_after_a_failed_answer_is_detected(self):
+        shut = ' shutdown(wait->fd, SHUT_RDWR);'
+        self.assertEqual(SOURCE.count(shut), 1)
+        self.run_harness(SOURCE.replace(shut, ' {}'), message='the connection is shut')
 
 
 if __name__ == '__main__':

@@ -27,6 +27,7 @@
 #include <new>
 #include <vector>
 
+#include "entry_lease.h"
 #include "entry_maps.h"
 #include "fileport.h"
 #include "ipc.h"
@@ -48,8 +49,8 @@ namespace {
 
 // An entry (a VM object, in XNU's terms) lives while a port names it or a process has it
 // mapped. Ports are counted here; mappings are not (they end with munmap and with a
-// process's death), so entries no port names are looked for in the processes' maps from
-// time to time and the unmapped ones freed (collect()).
+// process's death), so from time to time it is found out which of the entries no port names
+// are still mapped, and the others are freed (collect_unlocked).
 struct Entry {
   bool used;
   bool immutable;  // true => CoW snapshot (VM_COPY / vm_copy); clients always map MAP_PRIVATE
@@ -118,6 +119,7 @@ struct Table {
 Table* g;
 pthread_t g_collector_thread{};
 pid_t g_collector_owner_pid = 0;
+int g_leases_tell = -1;  // whether leases tell which files are mapped, -1 not known yet (the collector's thread)
 
 // Per-process cache of memory-entry mappings and write-protected CoW snapshot ranges.
 // Protected by a futex Lock that is never held across guest memory dereferences, so
@@ -563,9 +565,37 @@ bool scan_mapped_entries(bool (&cand)[kEntries], size_t remaining, bool track_fd
   return complete;
 }
 
-// Frees the entries that no port names and no process maps, scanning /proc/<pid>/maps outside
-// the global cross-process g->lock.
-void collect_unlocked(uint64_t claim_token = 0, bool track_fd = false) {
+// The same for the collector's thread, by asking Linux about each candidate's file alone
+// (entry_lease.h). False where that does not tell: the candidates left are still to be looked for.
+bool exclude_used_entries(bool (&cand)[kEntries], size_t& remaining) {
+  char p[path::kMax + 64];
+  if (g_leases_tell < 0) {
+    file_of(0, p, sizeof p);  // no entry has that number
+    Hold open_guard(trap::g_open_lock);
+    g_leases_tell = file_use_sees_mappings(p);
+    ILOG(kVm, "memory entries: leases %s", g_leases_tell ? "tell which are mapped" : "do not tell");
+  }
+  if (!g_leases_tell) return false;
+  for (int i = 1; i < kEntries && remaining; ++i) {
+    if (!cand[i]) continue;
+    file_of(i, p, sizeof p);
+    FileUse use;
+    {
+      // No fork and no guest dup2 while the descriptor is there.
+      Hold open_guard(trap::g_open_lock);
+      use = file_use(p);
+    }
+    if (use == FileUse::kUnknown) return false;
+    if (use == FileUse::kNone) continue;
+    cand[i] = false;
+    --remaining;
+  }
+  return true;
+}
+
+// Frees the entries that no port names and no process maps, looking for the mappings outside
+// the global cross-process g->lock. `collector`: on the collector's own thread.
+void collect_unlocked(uint64_t claim_token = 0, bool collector = false) {
   bool cand[kEntries] = {};
   bool examined[kEntries] = {};
   uint32_t cand_gen[kEntries] = {};
@@ -600,7 +630,8 @@ void collect_unlocked(uint64_t claim_token = 0, bool track_fd = false) {
   }
   // Once every candidate has a mapping, no further scan can change what
   // this pass can unlink.
-  const bool complete = scan_mapped_entries(cand, remaining, track_fd);
+  const bool complete = (collector && exclude_used_entries(cand, remaining)) ||
+                        scan_mapped_entries(cand, remaining, /*track_fd=*/collector);
   {
     shm::Hold h(g->lock);
     if (complete) {
@@ -676,7 +707,7 @@ void* collector_main(void*) {
     if (g->collector_stop.load(std::memory_order_acquire) != 0) return nullptr;
     if (!threshold_reached_unlocked()) continue;
     reclaim_dead_remote();
-    if (uint64_t tok = claim_threshold_collect()) collect_unlocked(tok, /*track_fd=*/true);
+    if (uint64_t tok = claim_threshold_collect()) collect_unlocked(tok, /*collector=*/true);
   }
 }
 
@@ -1580,6 +1611,7 @@ void start_collector() {
   int32_t expected = 0;
   if (!g->collector_pid.compare_exchange_strong(expected, -1, std::memory_order_acq_rel)) return;
   g->collector_stop.store(0, std::memory_order_release);
+  g_leases_tell = -1;
   if (create_host_thread(&g_collector_thread, nullptr, collector_main, nullptr) == 0) {
     g_collector_owner_pid = self;
     g->collector_pid.store(self, std::memory_order_release);

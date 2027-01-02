@@ -17,6 +17,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <sys/wait.h>
 #include <ucontext.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -33,6 +34,7 @@
 #include <utility>
 #include <vector>
 
+#include "../../kernel/entry_lease.h"
 #include "../../kernel/ipc.h"
 #include "../../kernel/isa_compat.h"
 #include "../../kernel/log.h"
@@ -80,6 +82,34 @@ extern "C" bool __wrap__ZN6idroid2vm10write_heldEm(uint64_t addr) {
   mprotect(reinterpret_cast<void*>(g_held_page), 4096, PROT_READ | PROT_WRITE);
   g_held_page = 0;
   return true;
+}
+// What a request for a lease is answered: as Linux does, with a refusal as where there are none, or
+// always with the lease, as on a file system that maps another file than the one opened.
+enum class Leases { kReal, kRefused, kBlind };
+static std::atomic<Leases> g_leases{Leases::kReal};
+static std::atomic<const char*> g_open_under_lease{nullptr};  // opened by another thread as the lease is given
+static pthread_t g_opener;
+static std::atomic<int> g_opened{-1};
+extern "C" int __real_fcntl(int, int, ...);
+extern "C" int __wrap_fcntl(int fd, int cmd, ...) {
+  va_list ap;
+  va_start(ap, cmd);
+  const long arg = va_arg(ap, long);
+  va_end(ap);
+  if (cmd == F_SETLEASE && g_leases.load() != Leases::kReal) {
+    errno = EINVAL;
+    return g_leases.load() == Leases::kBlind ? 0 : -1;
+  }
+  const int r = __real_fcntl(fd, cmd, arg);
+  const char* path = cmd == F_SETLEASE && arg == F_WRLCK && r == 0 ? g_open_under_lease.exchange(nullptr) : nullptr;
+  if (path) {
+    pthread_create(&g_opener, nullptr, +[](void* p) -> void* {
+      g_opened.store(open(static_cast<const char*>(p), O_RDWR | O_CLOEXEC));
+      return nullptr;
+    }, const_cast<char*>(path));
+    usleep(50000);  // it waits for the lease by now
+  }
+  return r;
 }
 extern "C" int __real_fallocate(int, int, off_t, off_t);
 extern "C" int __wrap_fallocate(int fd, int mode, off_t off, off_t len) {
@@ -568,6 +598,128 @@ static void test_cache_data_replaced() {
   fail_replacement = 0;
   vm::set_cache_data(nullptr, 0);
   vm::release(at, 2 * vm::kPage);
+}
+
+// The collector's thread (ik-memobj-gc) frees what no port names and no process maps. It asks
+// Linux about the files of those entries alone, and reads the processes' maps only where that
+// does not tell.
+static uint64_t orphan(uint64_t len, uint64_t* eid) {  // an entry no port names; the inode of its file
+  uint32_t port = 0;
+  struct stat st {};
+  char p[path::kMax + 64];
+  if (memobj::make_entry(&len, 0, PROT_READ | PROT_WRITE | 0x020000u /*NAMED_CREATE*/, 0, &port) ||
+      entry_of(port, eid) != mig::Kobj::kMemEntry)
+    fatal("collector: make_entry failed");
+  path::format_shm_mem(p, sizeof p, path::shm_dir(), static_cast<int>(*eid));
+  if (stat(p, &st)) fatal("collector: no backing file");
+  ipc::port_deallocate(port);
+  return st.st_ino;
+}
+
+static void* map_orphan(uint64_t eid, int prot, int flags) {
+  char p[path::kMax + 64];
+  path::format_shm_mem(p, sizeof p, path::shm_dir(), static_cast<int>(eid));
+  const int fd = open(p, (prot & PROT_WRITE ? O_RDWR : O_RDONLY) | O_CLOEXEC);
+  void* m = fd < 0 ? MAP_FAILED : mmap(nullptr, vm::kPage, prot, flags, fd, 0);
+  if (m == MAP_FAILED) fatal("collector: cannot map the entry");
+  close(fd);
+  return m;
+}
+
+static bool has_file(uint64_t eid, uint64_t ino) {
+  struct stat st {};
+  char p[path::kMax + 64];
+  path::format_shm_mem(p, sizeof p, path::shm_dir(), static_cast<int>(eid));
+  return stat(p, &st) == 0 && st.st_ino == ino;
+}
+
+// Somebody opens a file while the lease on it stands: the opener waits until it is given back, and
+// what Linux tells the holder does no harm, with a handler for the signal and without.
+static void test_lease_broken(const char* path) {
+  static std::atomic<int> told{0};
+  const int made = open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  if (made < 0) fatal("lease: no file");
+  close(made);
+  for (const bool handler : {false, true}) {
+    told.store(0);
+    g_opened.store(-1);
+    signal(SIGURG, handler ? +[](int) { told.fetch_add(1); } : SIG_DFL);
+    g_open_under_lease.store(path);
+    const memobj::FileUse use = memobj::file_use(path);
+    const bool asked = !g_open_under_lease.load();
+    if (asked) pthread_join(g_opener, nullptr);
+    check(asked && use == memobj::FileUse::kNone && g_opened.load() >= 0 && told.load() == (handler ? 1 : 0),
+          handler ? "lease: a file opened meanwhile, told to a handler" : "lease: a file opened meanwhile, told to nobody");
+    close(g_opened.load());
+  }
+  signal(SIGURG, SIG_DFL);
+  unlink(path);
+}
+
+static void test_collector() {
+  static std::atomic<int> scans{0};
+  static std::atomic<int32_t> child{0};
+  proc::g_host_pids_hook = [](int32_t* out, int cap) -> int {
+    scans.fetch_add(1, std::memory_order_relaxed);
+    if (cap < 2) return 0;
+    out[0] = static_cast<int32_t>(getpid());
+    out[1] = child.load();
+    return out[1] > 0 ? 2 : 1;
+  };
+  char probe[path::kMax + 64];
+  path::format_shm_mem(probe, sizeof probe, path::shm_dir(), 0);
+  const bool tell = memobj::file_use_sees_mappings(probe);
+  if (tell)
+    test_lease_broken(probe);
+  else
+    printf("ok collector: leases do not tell on this file system\n");
+  for (const Leases leases : {Leases::kReal, Leases::kRefused, Leases::kBlind}) {
+    const char* how = leases == Leases::kReal      ? "by leases"
+                      : leases == Leases::kRefused ? "without leases"
+                                                   : "with leases that do not see mappings";
+    g_leases.store(leases);
+    scans.store(0);
+    memobj::start_collector();
+    // Mapped here to be written, here to be read, and in a child alone.
+    uint64_t eid[4], ino[4];
+    for (int i = 0; i < 3; ++i) ino[i] = orphan(vm::kPage, &eid[i]);
+    void* shared = map_orphan(eid[0], PROT_READ | PROT_WRITE, MAP_SHARED);
+    void* read_only = map_orphan(eid[1], PROT_READ, MAP_PRIVATE);
+    void* childs = map_orphan(eid[2], PROT_READ | PROT_WRITE, MAP_SHARED);
+    const pid_t pid = fork();
+    if (pid == 0)
+      for (;;) pause();
+    child.store(pid);
+    munmap(childs, vm::kPage);
+    // One more orphan takes the batch over its 32 MiB; the next entry made wakes the collector.
+    const auto collect = [&] {
+      uint32_t port = 0;
+      uint64_t len = vm::kPage;
+      ino[3] = orphan(33ull << 20, &eid[3]);
+      if (memobj::make_entry(&len, 0, PROT_READ | PROT_WRITE | 0x020000u, 0, &port)) fatal("collector: no entry");
+      for (int wait = 0; wait < 400 && has_file(eid[3], ino[3]); ++wait) usleep(5000);
+      usleep(20000);  // the files before it go first, and it is done
+      ipc::port_deallocate(port);
+      return !has_file(eid[3], ino[3]);
+    };
+    char what[160];
+    const bool freed = collect();
+    snprintf(what, sizeof what, "collector, %s: frees the unmapped entry and keeps the mapped ones", how);
+    check(freed && has_file(eid[0], ino[0]) && has_file(eid[1], ino[1]) && has_file(eid[2], ino[2]), what);
+    munmap(shared, vm::kPage);
+    munmap(read_only, vm::kPage);
+    kill(pid, SIGKILL);
+    waitpid(pid, nullptr, 0);
+    child.store(0);
+    snprintf(what, sizeof what, "collector, %s: frees them when they are mapped no more", how);
+    check(collect() && !has_file(eid[0], ino[0]) && !has_file(eid[1], ino[1]) && !has_file(eid[2], ino[2]), what);
+    memobj::stop_collector();
+    snprintf(what, sizeof what, "collector, %s: reads the processes' maps %s", how,
+             leases == Leases::kReal && tell ? "never" : "once for each");
+    check(scans.load() == (leases == Leases::kReal && tell ? 0 : 2), what);
+  }
+  g_leases.store(Leases::kReal);
+  proc::g_host_pids_hook = nullptr;
 }
 #endif
 
@@ -2944,42 +3096,9 @@ int main() {
     vm::release(none_src, vm::kPage);
   }
 
-  // Background threshold collector (ik-memobj-gc): runs off the caller's thread once started.
-  {
-    static pthread_t caller_tid;
-    static std::atomic<int> caller_scans{0};
-    static std::atomic<int> bg_scans{0};
-    caller_tid = pthread_self();
-    proc::g_host_pids_hook = [](int32_t* out, int cap) -> int {
-      if (pthread_equal(pthread_self(), caller_tid))
-        caller_scans.fetch_add(1, std::memory_order_relaxed);
-      else
-        bg_scans.fetch_add(1, std::memory_order_relaxed);
-      if (cap <= 0) return 0;
-      out[0] = static_cast<int32_t>(getpid());
-      return 1;
-    };
-    memobj::start_collector();
-    uint32_t p1 = 0, p2 = 0;
-    uint64_t sz1 = 33ull << 20, sz2 = vm::kPage;
-    int kr1 = memobj::make_entry(&sz1, 0, PROT_READ | PROT_WRITE | 0x020000u /*NAMED_CREATE*/, 0, &p1);
-    if (kr1 == 0 && p1) ipc::port_deallocate(p1);
-    int kr2 = memobj::make_entry(&sz2, 0, PROT_READ | PROT_WRITE | 0x020000u /*NAMED_CREATE*/, 0, &p2);
-    const int sync_scans = caller_scans.load(std::memory_order_relaxed);
-    int32_t de = -1;
-    int64_t db = -1;
-    for (int wait = 0; wait < 200; ++wait) {
-      memobj::dead_counters(&de, &db);
-      if (de == 0 && db == 0 && bg_scans.load(std::memory_order_relaxed) > 0) break;
-      usleep(5000);
-    }
-    memobj::stop_collector();
-    proc::g_host_pids_hook = nullptr;
-    check(kr1 == 0 && kr2 == 0 && sync_scans == 0 && bg_scans.load(std::memory_order_relaxed) > 0 &&
-              de == 0 && db == 0,
-          "async collector: threshold GC runs on background thread and reclaims orphan entries");
-    if (p2) ipc::port_deallocate(p2);
-  }
+#ifdef IDROID_MEMOBJ_REAL_VM
+  test_collector();
+#endif
 
   // A second mapping of JIT memory, made before there is code in it, brings none of it in; one made
   // after does what is there. Only on a host with 4 KB pages, where the kernel asks which are in.

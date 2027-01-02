@@ -12,21 +12,31 @@ namespace idroid::memobj {
 
 enum class FileUse { kNone, kSome, kUnknown };
 
+// Who opens a file while a lease on it stands waits until it is given back, and Linux tells the
+// holder with a signal. That takes an entry that got a port again in just that moment. file_use
+// has it sent to the thread that asks alone, which calls this once before and then never takes
+// it: no handler of the guest's runs, and no call one of its threads waits in is interrupted.
+inline void block_lease_signal() {
+  sigset_t set;
+  sigemptyset(&set);
+  sigaddset(&set, SIGURG);
+  pthread_sigmask(SIG_BLOCK, &set, nullptr);
+}
+
 // Whether any process has the file open or mapped. Linux gives a write lease only while the
 // asking descriptor is the file's only one, and a mapping keeps the description it was made
 // from: a few calls say what otherwise takes the maps of every process. The caller keeps its
-// process from forking meanwhile (a child would inherit the descriptor).
+// process from forking meanwhile (a child would inherit the descriptor), and has called
+// block_lease_signal on this thread.
 inline FileUse file_use(const char* path) {
   const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);  // not waiting for another's lease to end
   if (fd < 0) {
     return errno == ENOENT ? FileUse::kNone : errno == EWOULDBLOCK ? FileUse::kSome : FileUse::kUnknown;
   }
   FileUse use = FileUse::kUnknown;
-  // Who opens the file while the lease stands waits until it is given back, and Linux tells the
-  // holder with a signal. That takes an entry that got a port again in just that moment, but
-  // SIGIO would end the process. SIGURG is ignored by default, and a handler of the guest's own
-  // has to look itself which of its sockets has urgent data, and finds none.
-  if (fcntl(fd, F_SETSIG, SIGURG) == 0) {
+  // The signal would be SIGIO to the whole process otherwise.
+  f_owner_ex owner = {F_OWNER_TID, gettid()};
+  if (fcntl(fd, F_SETOWN_EX, &owner) == 0 && fcntl(fd, F_SETSIG, SIGURG) == 0) {
     if (fcntl(fd, F_SETLEASE, F_WRLCK) == 0) {
       use = FileUse::kNone;
       fcntl(fd, F_SETLEASE, F_UNLCK);

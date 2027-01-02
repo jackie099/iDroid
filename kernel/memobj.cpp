@@ -685,6 +685,7 @@ bool request_async_collect() {
 void* collector_main(void*) {
   prctl(PR_SET_NAME, "ik-memobj-gc", 0, 0, 0);
   setpriority(PRIO_PROCESS, 0, 10);
+  block_lease_signal();
   uint32_t seen = 0;
   for (;;) {
     if (g->collector_stop.load(std::memory_order_acquire) != 0) return nullptr;

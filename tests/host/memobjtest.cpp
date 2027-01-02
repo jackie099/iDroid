@@ -90,12 +90,15 @@ static std::atomic<Leases> g_leases{Leases::kReal};
 static std::atomic<const char*> g_open_under_lease{nullptr};  // opened by another thread as the lease is given
 static pthread_t g_opener;
 static std::atomic<int> g_opened{-1};
+static pthread_t g_caller;  // the thread that makes the entries
+static std::atomic<int> g_by_caller{0};  // what the collector is to do on its own thread, done on that one
 extern "C" int __real_fcntl(int, int, ...);
 extern "C" int __wrap_fcntl(int fd, int cmd, ...) {
   va_list ap;
   va_start(ap, cmd);
   const long arg = va_arg(ap, long);
   va_end(ap);
+  if (cmd == F_SETLEASE && pthread_equal(pthread_self(), g_caller)) g_by_caller.fetch_add(1);
   if (cmd == F_SETLEASE && g_leases.load() != Leases::kReal) {
     errno = EINVAL;
     return g_leases.load() == Leases::kBlind ? 0 : -1;
@@ -104,6 +107,10 @@ extern "C" int __wrap_fcntl(int fd, int cmd, ...) {
   const char* path = cmd == F_SETLEASE && arg == F_WRLCK && r == 0 ? g_open_under_lease.exchange(nullptr) : nullptr;
   if (path) {
     pthread_create(&g_opener, nullptr, +[](void* p) -> void* {
+      sigset_t urgent;  // a thread of the guest's, which would take the signal
+      sigemptyset(&urgent);
+      sigaddset(&urgent, SIGURG);
+      pthread_sigmask(SIG_UNBLOCK, &urgent, nullptr);
       g_opened.store(open(static_cast<const char*>(p), O_RDWR | O_CLOEXEC));
       return nullptr;
     }, const_cast<char*>(path));
@@ -633,8 +640,8 @@ static bool has_file(uint64_t eid, uint64_t ino) {
   return stat(p, &st) == 0 && st.st_ino == ino;
 }
 
-// Somebody opens a file while the lease on it stands: the opener waits until it is given back, and
-// what Linux tells the holder does no harm, with a handler for the signal and without.
+// Somebody opens a file while the lease on it stands: the opener waits until it is given back. What
+// Linux tells the holder stays with the thread that asked, whatever the process does with the signal.
 static void test_lease_broken(const char* path) {
   static std::atomic<int> told{0};
   const int made = open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
@@ -648,8 +655,15 @@ static void test_lease_broken(const char* path) {
     const memobj::FileUse use = memobj::file_use(path);
     const bool asked = !g_open_under_lease.load();
     if (asked) pthread_join(g_opener, nullptr);
-    check(asked && use == memobj::FileUse::kNone && g_opened.load() >= 0 && told.load() == (handler ? 1 : 0),
-          handler ? "lease: a file opened meanwhile, told to a handler" : "lease: a file opened meanwhile, told to nobody");
+    check(asked && use == memobj::FileUse::kNone && g_opened.load() >= 0,
+          "lease: a file opened meanwhile is opened once it is given back");
+    sigset_t urgent;
+    sigemptyset(&urgent);
+    sigaddset(&urgent, SIGURG);
+    const timespec now{};
+    check(sigtimedwait(&urgent, nullptr, &now) == SIGURG && told.load() == 0,
+          handler ? "lease: the signal stays with the thread that asked, a handler does not run"
+                  : "lease: the signal stays with the thread that asked");
     close(g_opened.load());
   }
   signal(SIGURG, SIG_DFL);
@@ -661,11 +675,16 @@ static void test_collector() {
   static std::atomic<int32_t> child{0};
   proc::g_host_pids_hook = [](int32_t* out, int cap) -> int {
     scans.fetch_add(1, std::memory_order_relaxed);
+    if (pthread_equal(pthread_self(), g_caller)) g_by_caller.fetch_add(1);
     if (cap < 2) return 0;
     out[0] = static_cast<int32_t>(getpid());
     out[1] = child.load();
     return out[1] > 0 ? 2 : 1;
   };
+  g_caller = pthread_self();
+  sigset_t before;
+  pthread_sigmask(SIG_SETMASK, nullptr, &before);
+  memobj::block_lease_signal();
   char probe[path::kMax + 64];
   path::format_shm_mem(probe, sizeof probe, path::shm_dir(), 0);
   const bool tell = memobj::file_use_sees_mappings(probe);
@@ -673,12 +692,14 @@ static void test_collector() {
     test_lease_broken(probe);
   else
     printf("ok collector: leases do not tell on this file system\n");
+  pthread_sigmask(SIG_SETMASK, &before, nullptr);
   for (const Leases leases : {Leases::kReal, Leases::kRefused, Leases::kBlind}) {
     const char* how = leases == Leases::kReal      ? "by leases"
                       : leases == Leases::kRefused ? "without leases"
                                                    : "with leases that do not see mappings";
     g_leases.store(leases);
     scans.store(0);
+    g_by_caller.store(0);
     memobj::start_collector();
     // Mapped here to be written, here to be read, and in a child alone.
     uint64_t eid[4], ino[4];
@@ -687,6 +708,7 @@ static void test_collector() {
     void* read_only = map_orphan(eid[1], PROT_READ, MAP_PRIVATE);
     void* childs = map_orphan(eid[2], PROT_READ | PROT_WRITE, MAP_SHARED);
     const pid_t pid = fork();
+    if (pid < 0) fatal("collector: no child process");
     if (pid == 0)
       for (;;) pause();
     child.store(pid);
@@ -717,6 +739,8 @@ static void test_collector() {
     snprintf(what, sizeof what, "collector, %s: reads the processes' maps %s", how,
              leases == Leases::kReal && tell ? "never" : "once for each");
     check(scans.load() == (leases == Leases::kReal && tell ? 0 : 2), what);
+    snprintf(what, sizeof what, "collector, %s: looks on a thread of its own", how);
+    check(g_by_caller.load() == 0, what);
   }
   g_leases.store(Leases::kReal);
   proc::g_host_pids_hook = nullptr;

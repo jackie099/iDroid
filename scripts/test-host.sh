@@ -664,7 +664,7 @@ if [ "$TARGET" = local ] && [ ! -x build/host/swapimagestest ]; then
     tests/host/swapimagestest.cpp -o build/host/swapimagestest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/givenbacktest ]; then
-  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     tests/host/givenbacktest.cpp -o build/host/givenbacktest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/peerwatchtest ]; then

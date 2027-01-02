@@ -14,34 +14,50 @@ namespace idroid {
 // them from every core, and the block is written again before memory could run short.
 //
 // So Linux is not told again of a range it was told of less than kAgainNs ago. The advice is a
-// hint: the pages left out stay the program's, as on a system that has memory to spare, until the
-// range is given back once more after that time. At most kSlots ranges of kMaxBytes stay so.
+// hint: the pages left out stay the program's, until the range is given back once more after that
+// time. A program may never do so, and Linux cannot be told later, as the range may be in use
+// again by then. So a slot keeps a range left out until Linux was told of it again, and a range
+// that finds no slot free is told each time: at most kSets * kWays ranges of kMaxBytes stay out.
 class GivenBack {
  public:
-  static constexpr uint64_t kMaxBytes = 64 * 1024;
+  static constexpr uint64_t kMaxBytes = 16 * 1024;  // a Darwin page, as nearly all of them are
   static constexpr uint64_t kAgainNs = 500'000'000;
-  static constexpr uint32_t kSlots = 256;
+  static constexpr uint32_t kSets = 64, kWays = 4;
 
-  // Whether to tell Linux that [addr, addr + bytes), of whole 4 KiB pages, is given back at
-  // `now_ns`. Of two threads in one slot at once, either may be forgotten: it is told again.
+  // Whether to tell Linux that [addr, addr + bytes), of whole 4 KiB pages, is given back at `now_ns`.
   bool tell(uint64_t addr, uint64_t bytes, uint64_t now_ns) {
     if (bytes > kMaxBytes) return true;
-    Slot& slot = slots_[(addr >> 14 ^ addr >> 22) % kSlots];
+    Set& set = sets_[(addr >> 14 ^ addr >> 22) % kSets];
+    if (set.busy.exchange(true, std::memory_order_acquire)) return true;  // another thread is at it
     const uint64_t range = addr | bytes >> 12;
-    if (slot.range.load(std::memory_order_relaxed) == range &&
-        now_ns - slot.told_ns.load(std::memory_order_relaxed) < kAgainNs)
-      return false;
-    slot.told_ns.store(now_ns, std::memory_order_relaxed);
-    slot.range.store(range, std::memory_order_relaxed);
-    return true;
+    Slot* slot = nullptr;  // the range's own, or the one told of longest ago that none is kept in
+    for (Slot& way : set.ways) {
+      if (way.range == range) {
+        slot = &way;
+        break;
+      }
+      if (!way.left_out && (!slot || way.told_ns < slot->told_ns)) slot = &way;
+    }
+    const bool again = slot && slot->range == range && now_ns - slot->told_ns < kAgainNs;
+    if (again)
+      slot->left_out = true;
+    else if (slot)
+      *slot = {range, now_ns, false};
+    set.busy.store(false, std::memory_order_release);
+    return !again;
   }
 
  private:
   struct Slot {
-    std::atomic<uint64_t> range{0};  // the address, and its pages in the bits below a page
-    std::atomic<uint64_t> told_ns{0};
+    uint64_t range = 0;  // the address, and its pages in the bits below a page
+    uint64_t told_ns = 0;
+    bool left_out = false;  // Linux was not told of the last time it was given back
   };
-  Slot slots_[kSlots];
+  struct Set {
+    std::atomic<bool> busy{false};  // a thread reads or writes the rest
+    Slot ways[kWays];
+  };
+  Set sets_[kSets];
 };
 
 }  // namespace idroid

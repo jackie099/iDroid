@@ -8,6 +8,7 @@
 enum class PageRead { kNormal, kDenied, kInterruptedShort, kError, kSwap, kWriter, kFileRemap };
 static PageRead page_read = PageRead::kNormal;
 static int pagemap_fd = -1, pagemap_calls = 0, replacement_fd = -1;
+static int maps_opens = 0;
 static uint64_t written_bytes = 0;  // what snapshots took without a mapping of their file
 static uint64_t source_addr = 0, source_len = 0, host_page = 0;
 static bool changed_source = false;
@@ -21,6 +22,7 @@ static int snapshot_open(const char* path, int flags, ...) {
     va_end(ap);
   }
   const bool pm = !strcmp(path, "/proc/self/pagemap");
+  if (!strcmp(path, "/proc/self/maps")) ++maps_opens;
   bool denied = page_read == PageRead::kDenied;
 #ifdef MEMOBJ_SPARSE_TEST_DENY_PAGEMAP
   denied = true;
@@ -90,6 +92,116 @@ static ssize_t snapshot_pwrite(int fd, const void* bytes, size_t size, off_t off
 #undef open
 #undef pread
 #undef pwrite
+
+static uint8_t byte_at(uint64_t addr) { return *reinterpret_cast<const volatile uint8_t*>(addr); }
+
+static bool store_faults(uint64_t addr) {
+  g_jmp_armed = 1;
+  const bool faulted = sigsetjmp(g_jmp, 1) != 0;
+  if (!faulted) *reinterpret_cast<volatile uint8_t*>(addr) = 0x77;
+  g_jmp_armed = 0;
+  return faulted;
+}
+
+// A copy of what the guest's mmap has noted (memobj::note_file, note_shared) is made without the
+// host's map, holds every byte, and leaves the source what it was.
+static void noted_sources(uint64_t src, uint64_t dst) {
+  constexpr uint64_t len = 1 << 20, skip = vm::kPage;
+  constexpr int kRw = PROT_READ | PROT_WRITE;
+  const auto tag = [](uint64_t off) { return static_cast<uint8_t>(off / vm::kPage * 7 + off / host_page % 4 + 1); };
+  const auto copy = [&](uint64_t from, uint64_t n, uint32_t* port, uint64_t* id) {
+    uint64_t size = n;
+    maps_opens = 0;
+    written_bytes = 0;
+    return memobj::make_entry(&size, from, kRw | 0x200000u, 0, port) == 0 &&
+           entry_of(*port, id) == mig::Kobj::kMemEntry;
+  };
+  const auto exact = [&](uint64_t id, uint64_t from_off, uint64_t n) {
+    uint64_t at = dst;
+    if (memobj::map_entry(id, &at, n, 0, 0, 0, true, kRw)) fatal("map a noted source's copy");
+    bool same = true;
+    for (uint64_t off = 0; off < n; off += host_page) same &= byte_at(dst + off) == tag(from_off + off);
+    vm::release(dst, n);
+    return same;
+  };
+  int file = static_cast<int>(syscall(SYS_memfd_create, "noted-source", 1));
+  if (file < 0 || ftruncate(file, len)) fatal("create a noted source");
+  for (uint64_t off = 0; off < len; off += host_page) {
+    const uint8_t b = tag(off);
+    if (pwrite(file, &b, 1, static_cast<off_t>(off)) != 1) fatal("fill a noted source");
+  }
+  const auto map = [&](int prot, int flags, int fd) {
+    memobj::on_unmap(src, len);
+    if (mmap(reinterpret_cast<void*>(src), len, prot, flags | MAP_FIXED, fd, 0) == MAP_FAILED)
+      fatal("map a noted source");
+    memobj::bump_maps_gen(src, src + len);
+  };
+
+  // A launch picture: a file's pages, few of them touched, copied from behind the file's header.
+  uint32_t port = 0, again = 0;
+  uint64_t id = 0, id2 = 0;
+  map(PROT_READ, MAP_PRIVATE, file);
+  memobj::note_file(src, len);
+  check(copy(src + skip, len - skip, &port, &id) && maps_opens == 0, "a noted file's copy reads no map");
+  check(written_bytes == len - skip, "and is written to its file, whole");
+  check(exact(id, skip, len - skip), "and holds the file's pages, touched or not");
+  check(copy(src + skip, len - skip, &again, &id2) && id2 == id && !written_bytes,
+        "a repeated copy of it is the same snapshot");
+  check(byte_at(src) == tag(0) && byte_at(src + len - host_page) == tag(len - host_page) &&
+            store_faults(src) && store_faults(src + skip),
+        "the file's mapping is readable only, as before");
+  ipc::port_deallocate(port);
+  ipc::port_deallocate(again);
+
+  // The note says nothing of what comes there next.
+  map(kRw, MAP_PRIVATE | MAP_ANONYMOUS, -1);
+  for (uint64_t off = 0; off < len; off += host_page) *reinterpret_cast<uint8_t*>(src + off) = tag(off);
+  check(copy(src, len, &port, &id) && maps_opens > 0, "the next mapping there is looked up");
+  *reinterpret_cast<volatile uint8_t*>(src) = 0xee;
+  check(byte_at(src) == 0xee && exact(id, 0, len), "it stays writable, and its copy as it was");
+  ipc::port_deallocate(port);
+  map(PROT_READ, MAP_PRIVATE, file);
+  memobj::note_file(src, len);
+  memobj::on_protect(src, len, kRw);
+  if (mprotect(reinterpret_cast<void*>(src), len, kRw)) fatal("make a noted source writable");
+  check(copy(src, len, &port, &id) && maps_opens > 0, "a file's mapping made writable is looked up");
+  *reinterpret_cast<volatile uint8_t*>(src) = 0xee;
+  check(byte_at(src) == 0xee && exact(id, 0, len), "a store to it stays out of the copy");
+  ipc::port_deallocate(port);
+
+  // Shared anonymous memory: a copy of it is a whole one, and it stays shared.
+  map(kRw, MAP_SHARED | MAP_ANONYMOUS, -1);
+  for (uint64_t off = 0; off < len; off += host_page) *reinterpret_cast<uint8_t*>(src + off) = tag(off);
+  memobj::note_shared(src, len);
+  check(copy(src, len, &port, &id) && maps_opens == 0, "a copy of noted shared memory reads no map");
+  *reinterpret_cast<volatile uint8_t*>(src) = 0xee;
+  check(byte_at(src) == 0xee && exact(id, 0, len), "a store to shared memory stays out of the copy");
+  ipc::port_deallocate(port);
+  vm::release(src, len);
+
+  // Pages that cannot be read: past a file's end they are zeros in the copy, and without the
+  // right to read them there is no copy. Neither leaves the source guarded.
+  map(PROT_READ, MAP_PRIVATE, file);
+  if (ftruncate(file, len - 2 * vm::kPage)) fatal("shorten a noted source");
+  check(copy(src, len, &port, &id), "a file mapped past its end is copied");
+  uint64_t at = dst;
+  if (memobj::map_entry(id, &at, len, 0, 0, 0, true, kRw)) fatal("map a short file's copy");
+  check(byte_at(dst) == tag(0) && byte_at(dst + len - 2 * vm::kPage - host_page) == tag(len - 2 * vm::kPage - host_page) &&
+            !byte_at(dst + len - 2 * vm::kPage) && !byte_at(dst + len - 1),
+        "with zeros from its end on");
+  vm::release(dst, len);
+  ipc::port_deallocate(port);
+  map(kRw, MAP_PRIVATE | MAP_ANONYMOUS, -1);
+  memset(reinterpret_cast<void*>(src), 0x5a, len);
+  if (mprotect(reinterpret_cast<void*>(src + len / 2), vm::kPage, PROT_NONE)) fatal("close a page");
+  uint64_t size = len;
+  check(memobj::make_entry(&size, src, kRw | 0x200000u, 0, &port) != 0, "no copy of a page closed to reading");
+  *reinterpret_cast<volatile uint8_t*>(src) = 0x5b;
+  check(byte_at(src) == 0x5b, "and the rest stays writable");
+  vm::release(src, len);
+  close(file);
+  memobj::collect_unlocked();
+}
 
 static bool readable_pagemap(uint64_t addr, uint64_t page) {
   int fd = snapshot_open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
@@ -287,6 +399,7 @@ int main(int argc, char**) {
       memobj::collect_unlocked();
     }
   }
+  if (argc == 1) noted_sources(src, dst);
   cleanup_dir(path::g_shm_dir);
   if (rmdir(root)) fatal("remove sparse snapshot directory");
   printf("memobjsparsetest: %d passed, %d failed\n", g_pass, g_fail);

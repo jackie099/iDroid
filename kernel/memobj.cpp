@@ -138,6 +138,20 @@ RegionNotes g_regions;
 // of memory noted here needs no walk of /proc/self/maps for its protections. Kept apart from
 // g_regions so mach_vm_region answers as before. Dropped wherever g_regions' notes are.
 RegionNotes g_fresh;
+// What the guest's mmap has mapped lately that is not private anonymous memory, for make_entry's
+// VM_COPY, whose walk of /proc/self/maps takes longer than the copy itself up to a megabyte or so:
+// whole pages of a private file mapping, readable only, and shared anonymous memory.
+// Dropped wherever g_regions' notes are.
+RegionNotes g_files;
+RegionNotes g_shared;
+
+void forget_notes(uint64_t lo, uint64_t hi) {
+  for (RegionNotes* notes : {&g_regions, &g_fresh, &g_files, &g_shared}) notes->forget(lo, hi);
+}
+
+void reset_notes(bool keep) {
+  for (RegionNotes* notes : {&g_regions, &g_fresh, &g_files, &g_shared}) notes->reset(keep);
+}
 
 constexpr int kLocalMaps = 512;
 LocalMap g_local[kLocalMaps];
@@ -268,8 +282,7 @@ bool insert_slot_locked(const LocalMap& m) {
 // allocate a slot for the surviving right tail, unprotects that tail so no writable page
 // is ever left write-protected without a LocalMap entry.
 void remove_overlap_locked(uint64_t lo, uint64_t hi) {
-  g_regions.forget(lo, hi);  // (what comes there instead is mapped over it directly)
-  g_fresh.forget(lo, hi);
+  forget_notes(lo, hi);  // (what comes there instead is mapped over it directly)
   if (hi <= lo || g_local_used == 0) return;
   for (int i = g_local_used - 1; i >= 0; --i) {
     if (i >= g_local_used) continue;
@@ -2013,18 +2026,21 @@ bool prepare_write(uint64_t addr, uint64_t len) {
 }
 
 void note_region(uint64_t addr, uint64_t len) { g_regions.add(addr, addr + vm::round_up(len)); }
-void forget_region(uint64_t addr, uint64_t len) {
-  g_regions.forget(addr, addr + len);
-  g_fresh.forget(addr, addr + len);
-}
+void forget_region(uint64_t addr, uint64_t len) { forget_notes(addr, addr + len); }
 void note_fresh(uint64_t addr, uint64_t len) { g_fresh.add(addr, addr + vm::round_up(len)); }
+// (A smaller copy does not ask.)
+void note_file(uint64_t addr, uint64_t len) {
+  if (len >= kCowMinSize) g_files.add(addr, addr + len);
+}
+void note_shared(uint64_t addr, uint64_t len) {
+  if (len >= kCowMinSize) g_shared.add(addr, addr + len);
+}
 
 void on_unmap(uint64_t addr, uint64_t len) {
   if (!len) return;
   gpu::on_unmap(addr, len);
   bump_maps_gen(addr, addr + len);
-  g_regions.forget(addr, addr + len);
-  g_fresh.forget(addr, addr + len);
+  forget_notes(addr, addr + len);
   isa_compat::forget(addr, len);
   uint64_t u0 = addr, u1 = addr + len;
   if (g && u0 < kRemoteHi && u1 > kRemoteLo) {
@@ -2103,8 +2119,7 @@ void on_protect(uint64_t addr, uint64_t len, int new_prot) {
   gpu::on_protect(addr, len, new_prot);
   vm::note_cache_data_change(addr, len);
   bump_maps_gen();
-  g_regions.forget(addr, addr + len);  // (the host may yet refuse it: its map answers from now on)
-  g_fresh.forget(addr, addr + len);
+  forget_notes(addr, addr + len);  // (the host may yet refuse it: its map answers from now on)
   // write_code restores RX. Stop rewriting as soon as a mapping requests
   // any other protection, even if there are no CoW mappings to update.
   if (new_prot != (PROT_READ | PROT_EXEC)) isa_compat::forget(addr, len);
@@ -2157,8 +2172,7 @@ void reset_local() {
   // Called during exec (single-threaded after fork): clear the spinlocks directly in case
   // another parent thread held them at the moment of fork(), matching vm::reset().
   isa_compat::forget_all();
-  g_regions.reset(false);
-  g_fresh.reset(false);
+  reset_notes(false);
   g_copy_busy.clear(std::memory_order_relaxed);
   new (&g_local_lock) Lock();
   // Readers stop at g_local_used and insertion overwrites a whole slot.
@@ -2175,8 +2189,7 @@ void reset_local() {
 
 void reset_lock_after_fork() {
   isa_compat::reset_after_fork();
-  g_regions.reset(true);
-  g_fresh.reset(true);
+  reset_notes(true);
   g_copy_busy.clear(std::memory_order_relaxed);
   new (&g_local_lock) Lock();
   new (&g_completed_lock) Lock();
@@ -2581,8 +2594,20 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
     bool guarded = false;
     int orig_prot = PROT_READ | PROT_WRITE;
     MapInfo src_mi{};
-    if (want_copy && len >= kCowMinSize) {
-      if (map_info(addr, &src_mi) && src_mi.lo <= addr) {
+    const auto noted = [&](RegionNotes& notes) {
+      return notes.find(addr, &src_mi.lo, &src_mi.hi) && addr + len <= src_mi.hi;
+    };
+    // Shared memory gets no guard, so the map has nothing to tell. (Should the note be wrong, the
+    // copy is a whole one all the same.)
+    if (want_copy && len >= kCowMinSize && !noted(g_shared)) {
+      bool known = noted(g_files);
+      if (known) {
+        src_mi.prot = PROT_READ;
+        src_mi.path[0] = '/';  // (a file's absent pages are not zeros)
+      } else {
+        known = map_info(addr, &src_mi) && src_mi.lo <= addr;
+      }
+      if (known) {
         orig_prot = src_mi.prot;
         if (!(src_mi.prot & PROT_EXEC) && addr + len <= src_mi.hi &&
             !src_mi.shared && (src_mi.prot & PROT_READ)) {

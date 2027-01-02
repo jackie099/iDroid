@@ -1816,6 +1816,10 @@ Sys do_mmap(const uint64_t* a) {
   // Fresh private anonymous memory is what mach_vm_region asks of next (Metal's no-copy buffers
   // over pages just mapped): the note answers it without reading the host's map again.
   if (anon && !shared && prot == (PROT_READ | PROT_WRITE)) memobj::note_region(addr, len);
+  // And a copy of a launch picture's file, or of a layer's shared memory, asks what it is.
+  if (anon && shared) memobj::note_shared(addr, len);
+  if (!anon && !shared && !code && prot == PROT_READ && meta.is_reg && meta.size > off)
+    memobj::note_file(addr, std::min(vm::round_down(static_cast<uint64_t>(meta.size - off)), len));
   ILOG(kVm, "mmap %#llx+%#llx prot %d flags %#x fd %d off %#llx", (unsigned long long)addr,
        (unsigned long long)len, prot, flags, fd, (unsigned long long)off);
   return Sys::ok(addr);

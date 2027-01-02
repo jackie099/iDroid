@@ -135,6 +135,10 @@ void forget_region(uint64_t addr, uint64_t len);
 // [addr, addr + len) is private anonymous memory vm::map_anon has just made, readable and
 // writable: make_entry shares it without reading /proc/self/maps.
 void note_fresh(uint64_t addr, uint64_t len);
+// What the guest's mmap mapped, for make_entry's VM_COPY: pages wholly inside a file, private and
+// readable only, and shared anonymous memory.
+void note_file(uint64_t addr, uint64_t len);
+void note_shared(uint64_t addr, uint64_t len);
 void on_protect(uint64_t addr, uint64_t len, int new_prot);
 // Advances the per-process VMA snapshot generation. Any path that creates, replaces,
 // unmaps, or changes protection on a host mapping in [vm::reserved_lo(), vm::guest_hi()) must
